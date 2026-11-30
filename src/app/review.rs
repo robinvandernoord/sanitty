@@ -23,7 +23,7 @@ impl App {
         self.completion = None;
         self.in_review = true;
         let root = self.root.clone();
-        let review = self.review.get_or_insert_with(|| Review::new(root));
+        let review = self.review.get_or_insert_with(|| Review::new(&root));
         let outcome = review.open();
         self.review_outcome(outcome);
     }

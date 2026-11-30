@@ -264,12 +264,24 @@ impl Doc {
         self.apply(edit, cause);
     }
 
+    /// Enter: the new line starts with the current line's indentation, but
+    /// only the part before the caret. Pressing Enter inside the indentation
+    /// (at the start of an indented line) then leaves the line's own indent as
+    /// it was, instead of adding a copy to it each time.
     pub fn newline(&mut self) {
-        let edit = editing::newline(
+        let caret = self.selection().map_or(self.caret(), |range| range.start);
+        let line = self.buffer.line(caret.line as usize).unwrap_or_default();
+        let indent: String = line
+            .chars()
+            .take_while(|chr| *chr == ' ' || *chr == '\t')
+            .take(caret.col as usize)
+            .collect();
+        let edit = editing::newline_indented(
             self.caret(),
             self.selection(),
             &self.buffer,
             self.buffer.version(),
+            Some(&indent),
         );
         self.apply(edit, EditCause::Newline);
     }
@@ -452,6 +464,25 @@ impl Doc {
         }
     }
 
+    /// The text position under a screen cell of the editor drawn in `area`.
+    pub fn pos_at(&self, area: ratatui::layout::Rect, col: u16, row: u16) -> LineCol {
+        self.state.pos_at(area, &self.buffer, &[], col, row)
+    }
+
+    /// Select from `anchor` to `head` with the mouse (a caret when they are
+    /// equal); scrolls only if the head is off screen.
+    pub fn select_from_pointer(&mut self, anchor: LineCol, head: LineCol) {
+        self.state.set_cursor_state_from_pointer(
+            &self.buffer,
+            karet_core::CursorState::single(karet_core::Selection { anchor, head }),
+        );
+    }
+
+    /// Scroll the view by `rows` (up when negative) without moving the caret.
+    pub fn scroll_rows(&mut self, rows: i32) {
+        self.state.scroll_rows(&self.buffer, &[], false, rows);
+    }
+
     pub fn selected_text(&self) -> Option<String> {
         self.selection()
             .filter(|range| !range.is_empty())
@@ -572,14 +603,15 @@ pub fn lsp_language(path: &Path) -> Option<&'static str> {
         "tsx" => "typescriptreact",
         "js" | "mjs" | "cjs" => "javascript",
         "jsx" => "javascriptreact",
+        "mojo" | "\u{1f525}" => "mojo",
         _ => return None,
     })
 }
 
 fn comment_prefix(path: &Path) -> Option<&'static str> {
     Some(match path.extension()?.to_str()? {
-        "py" | "pyi" | "sh" | "bash" | "toml" | "yaml" | "yml" | "rb" | "dockerfile" | "conf"
-        | "ini" => "#",
+        "py" | "pyi" | "mojo" | "\u{1f525}" | "sh" | "bash" | "toml" | "yaml" | "yml" | "rb"
+        | "dockerfile" | "conf" | "ini" => "#",
         "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go" | "c" | "h" | "cpp" | "java"
         | "css" | "scss" | "json5" => "//",
         "sql" | "lua" => "--",
@@ -670,6 +702,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let incremental = spans(&doc).ok_or("no highlights after edits")?;
         assert_eq!(Some(incremental), spans(&fresh));
+        Ok(())
+    }
+
+    /// Enter at the start of an indented line opens a line above it and keeps
+    /// its indent; Enter after the text still copies the indent.
+    #[test]
+    fn enter_inside_the_indent_does_not_add_to_it() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("sanitty-enter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("a.mojo");
+        std::fs::write(&path, "def f():\n    return 0\n")?;
+        let mut doc = Doc::open(&path)?;
+        doc.goto(LineCol::new(1, 0));
+        doc.newline();
+        doc.newline();
+        assert_eq!(doc.buffer.text(), "def f():\n\n\n    return 0\n");
+        doc.goto(LineCol::new(3, 2));
+        doc.newline();
+        assert_eq!(doc.buffer.text(), "def f():\n\n\n  \n    return 0\n");
+        doc.goto(LineCol::new(4, 12));
+        doc.newline();
+        assert_eq!(doc.buffer.text(), "def f():\n\n\n  \n    return 0\n    \n");
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

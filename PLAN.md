@@ -13,7 +13,10 @@ Status: approved plan; shortcuts are starting defaults. Milestone 1 is built.
 - Not modal. One key per action, built on Alt: T3's terminal claims many Ctrl keys and
   may claim more, so only the universal Ctrl keys (copy, cut, paste, undo, save, select
   all, find) and PyCharm's F-keys remain. Every default arrives in both T3 and Ghostty.
-- Keyboard only. Mouse capture stays off so the terminal keeps normal text selection.
+- Keyboard first. The mouse works in the editor: a click places the caret, a drag selects
+  text (without the line numbers a terminal selection would include) and copies it on
+  release, and the wheel scrolls; elsewhere the wheel moves through lists like the arrow
+  keys. The terminal's own selection still works with Shift held.
 - Everything is rebindable in `~/.config/sanitty/keymap.toml`.
 
 ## Views
@@ -232,7 +235,7 @@ key check (`sanitty --check-keys`, 2026-11-19).
 | Code completion          | `Alt+J`          |
 | Duplicate line           | `Alt+D`          |
 | Delete line              | `Alt+Y`          |
-| Undo / redo              | `Ctrl+Z` / `Alt+Z` |
+| Undo / redo              | `Ctrl+Z` / `Ctrl+Shift+Z` |
 | Copy (quits without selection) / cut / paste | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` |
 | Select all               | `Ctrl+A`         |
 | Save                     | `Ctrl+S`         |
@@ -247,11 +250,11 @@ them. Inside the find bar, `Alt+C` / `Alt+W` / `Alt+X` toggle case, words and re
 
 ### Free keys
 
-128 keys arrive in both terminals and are bound to nothing; these are the pool for new
+129 keys arrive in both terminals and are bound to nothing; these are the pool for new
 bindings. Prefer Alt, then Ctrl+Alt.
 
 - Alt: 2, 3, 4, 5, 7, 8, 0, `-`, `=`, Backspace; U, O, P, `[`, `]`, `\`; A, `;`, `'`,
-  Enter (planned: run SQL); X, C, V, M; Up, Down
+  Enter (planned: run SQL); Z, X, C, V, M; Up, Down
 - Ctrl+Alt: Q, W, E, R, T, Y, U, I, O, P; S, D, F, G, H, J, K, L; Z, X, C, V, N, M;
   Shift+N; Up, Down, Left, Right
 - F-keys: F4, F5, F7, F9, F10, F11, F12; Shift+F1, F2, F4, F5, F7, F9, F10, F11, F12;
@@ -276,17 +279,26 @@ One Rust binary.
 - `karet-text`, `karet-editor`, `karet-syntax`, `karet-theme`: buffers, the editor widget,
   tree-sitter highlighting. A file keeps its syntax tree, so an edit reparses and
   recolours only what it touched (a keystroke in a 435 KB Python file: about 2 ms
-  instead of 160 ms).
+  instead of 160 ms). TypeScript and C++ are coloured with their base language's query
+  (JavaScript, C) added, Svelte and Astro scripts with that TypeScript query, Kotlin
+  with fuller rules than karet's, CMake with its `#!` rule fixed, and Mojo with the
+  Python grammar plus Mojo's own keywords; these reparse the whole file (`tshl.rs`).
 - `karet-lsp`: language servers. One per language, started on first use. Python uses
   Astral's ty (`ty server`) for types and navigation, with ruff (`ruff server`) alongside
   for lint and format: each server's problems are kept apart and shown merged, and
   Reformat asks the first server that can format (ruff for Python).
   When ruff is not installed, Python runs on ty alone, silently. ty is still beta, so basedpyright stays a configured fallback and
-  the choice is a setting. Rust uses rust-analyzer. TypeScript/JavaScript use
+  the choice is a setting. Rust uses rust-analyzer. Mojo uses `mojo-lsp-server` (the
+  project's pixi or `.venv` environment first, else PATH). TypeScript/JavaScript use
   TypeScript 7's own server (`tsc --lsp --stdio`, the project's `node_modules` first,
   else the `tsc` on PATH, e.g. from `bun i -g typescript`), with
   typescript-language-server as the fallback for older TypeScript (pointed at a global
-  `tsserver.js` when the project has none). No `package.json` is needed. Servers run on the host with the project's own venv.
+  `tsserver.js` when the project has none). No `package.json` is needed. Servers run on the host with the project's own venv. A server that stops is started
+  again (unless it stopped more than three times within a minute: then it is left off
+  and shown as `key!`); its problems
+  are dropped meanwhile. The top bar says "checking..." until a file's main server has
+  reported on it, and "not checked" when that server is off, so "no problems" is never a
+  guess.
 - `karet-diff` (with its `view` feature) and `karet-vcs`: diffs and git facts.
 - `sqlx`: databases.
 - Own code: views, popups, keymap, config, review model, compose discovery.

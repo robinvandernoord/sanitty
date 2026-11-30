@@ -29,6 +29,7 @@ use crate::picker::Picker;
 mod code;
 mod completion;
 mod input;
+mod mouse;
 mod navigate;
 mod review;
 mod view;
@@ -128,6 +129,10 @@ pub struct App {
     review: Option<crate::review::Review>,
     /// The Review view is on screen.
     in_review: bool,
+    /// Where the editor was last drawn, for mouse clicks.
+    editor_area: ratatui::layout::Rect,
+    /// Where a mouse drag in the editor started.
+    drag: Option<LineCol>,
     /// What the main loop should do next, if anything.
     pub request: Option<Request>,
     /// Whether the terminal speaks the kitty keyboard protocol.
@@ -177,6 +182,8 @@ impl App {
             request: None,
             review: None,
             in_review: false,
+            editor_area: ratatui::layout::Rect::default(),
+            drag: None,
             enhanced_keys: false,
         }
     }
@@ -206,6 +213,10 @@ impl App {
         match event {
             Event::Term(TermEvent::Key(key)) if key.kind != KeyEventKind::Release => {
                 self.on_key(key);
+                self.refresh_completion();
+            }
+            Event::Term(TermEvent::Mouse(mouse)) => {
+                self.on_mouse(mouse);
                 self.refresh_completion();
             }
             Event::Term(TermEvent::Paste(text)) => {
@@ -250,8 +261,9 @@ impl App {
                 }
                 self.lsp.failed(key, msg);
             }
+            Event::LspExited(key, id) => self.on_lsp_exited(key, id),
             Event::Diagnostics(key, path, version, related, diags) => {
-                self.on_diagnostics(key, path, (version, related), diags);
+                self.on_diagnostics(key, &path, (version, related), diags);
             }
             Event::Locations(nav, locs) => self.on_locations(nav, locs),
             Event::Rename(id, edit) => self.on_rename(id, edit),
@@ -303,10 +315,73 @@ impl App {
         }
     }
 
+    /// A server stopped: its problems are no longer known, so they go, and it
+    /// is started again (it then reopens every file), unless it stopped too
+    /// often.
+    fn on_lsp_exited(&mut self, key: &'static str, id: usize) {
+        let outcome = self.lsp.stopped(key, id);
+        if matches!(outcome, lsp::Stopped::Ignored) {
+            return;
+        }
+        self.problem_versions
+            .retain(|(_, server), _| *server != key);
+        let paths: Vec<PathBuf> = self.problem_parts.keys().cloned().collect();
+        for path in paths {
+            if let Some(parts) = self.problem_parts.get_mut(&path)
+                && parts.remove(key).is_some()
+            {
+                self.remerge(&path);
+            }
+        }
+        match outcome {
+            lsp::Stopped::Restarting => {
+                self.status = format!("The {key} language server stopped; starting it again");
+                let lang = self
+                    .docs
+                    .iter()
+                    .filter_map(|doc| doc.lsp_lang)
+                    .find(|lang| lsp::Hub::is_key(lang, key));
+                if let Some(lang) = lang {
+                    self.lsp.ensure(lang, &self.root, &self.tx);
+                }
+            }
+            lsp::Stopped::GaveUp => {
+                self.status =
+                    format!("The {key} language server keeps stopping; problems are not checked");
+            }
+            lsp::Stopped::Ignored => {}
+        }
+    }
+
+    /// Show a file's problems as its servers last reported them.
+    fn remerge(&mut self, path: &Path) {
+        let mut merged: Vec<karet_core::Diagnostic> = self
+            .problem_parts
+            .get(path)
+            .map_or_default(|parts| parts.values().flatten().cloned().collect());
+        merged.sort_by_key(|diag| (diag.range.start, diag.severity));
+        if let Some(doc) = self.docs.iter_mut().find(|doc| doc.path == path) {
+            doc.set_diagnostics(&merged);
+        }
+        if merged.is_empty() {
+            self.problems.remove(path);
+        } else {
+            self.problems.insert(path.to_path_buf(), merged);
+        }
+    }
+
+    /// Whether the main server for an open file has reported on it, so
+    /// "no problems" means something.
+    pub(super) fn checked(&self, path: &Path, lang: &str) -> bool {
+        self.problem_parts
+            .get(path)
+            .is_some_and(|parts| parts.contains_key(lsp::server_key(lang)))
+    }
+
     fn on_diagnostics(
         &mut self,
         key: &'static str,
-        path: PathBuf,
+        path: &Path,
         (version, related): (Option<i32>, bool),
         diags: Vec<karet_core::Diagnostic>,
     ) {
@@ -314,14 +389,19 @@ impl App {
         // Problems a server mentions for another file in a pull answer carry
         // no version: they do not replace a versioned report for an open
         // file, which gets reports of its own.
-        let open = self.docs.iter().any(|doc| doc.path == path);
-        if related && open && self.problem_versions.contains_key(&(path.clone(), key)) {
+        let open = self.docs.iter().any(|doc| doc.path == *path);
+        if related
+            && open
+            && self
+                .problem_versions
+                .contains_key(&(path.to_path_buf(), key))
+        {
             return;
         }
         if let Some(version) = version {
             let seen = self
                 .problem_versions
-                .entry((path.clone(), key))
+                .entry((path.to_path_buf(), key))
                 .or_insert(version);
             if version < *seen {
                 return;
@@ -329,18 +409,11 @@ impl App {
             *seen = version;
         }
         // Each server replaces only its own report; the file shows all.
-        let parts = self.problem_parts.entry(path.clone()).or_default();
-        parts.insert(key, diags);
-        let mut merged: Vec<karet_core::Diagnostic> = parts.values().flatten().cloned().collect();
-        merged.sort_by_key(|diag| (diag.range.start, diag.severity));
-        if let Some(doc) = self.docs.iter_mut().find(|doc| doc.path == path) {
-            doc.set_diagnostics(&merged);
-        }
-        if merged.is_empty() {
-            self.problems.remove(&path);
-        } else {
-            self.problems.insert(path, merged);
-        }
+        self.problem_parts
+            .entry(path.to_path_buf())
+            .or_default()
+            .insert(key, diags);
+        self.remerge(path);
     }
 
     fn on_hover(&mut self, path: PathBuf, pos: LineCol, text: Option<String>, popup: bool) {

@@ -9,7 +9,7 @@ sanitty is a non-modal IDE written in Rust that runs entirely in the terminal. J
 - Search Everywhere finds files, actions, workspace symbols and text. Jump directly to a file, symbol or line, reopen recent files, or browse the project tree.
 - Find and replace in the current file, or search across the project with Find in Files.
 - Language servers provide definition and implementation jumps, usages, rename, problems, quick documentation, formatting and completion. Completion applies auto-imports when the server supplies them.
-- Tree-sitter syntax highlighting (edits reparse only what changed, except in TypeScript), rainbow columns for CSV and TSV, and colour swatches next to colour values in style files.
+- Tree-sitter syntax highlighting for about 35 languages (edits reparse only what changed, except in TypeScript, C++, Kotlin, CMake, Svelte, Astro and Mojo, which get fuller colours than karet gives them; Mojo is coloured as Python plus its own keywords), rainbow columns for CSV and TSV, and colour swatches next to colour values in style files.
 - A Review view (`Alt+9`) for your uncommitted changes, this branch against main, one or more commits, or an open GitHub pull request (through `gh`): a side-by-side or inline diff in syntax colours, comments on lines and ranges, viewed marks, and the whole review copied to the clipboard as Markdown. Comments are kept between runs, outside the project.
 - Check Keys records which shortcuts reach sanitty.
 
@@ -28,7 +28,7 @@ cargo build --release --locked
 ./target/release/sanitty /path/to/project
 ```
 
-Pass a directory to open it as the workspace, or a file to open that file. With no path, sanitty starts in the current directory. Inside a Git checkout, the workspace is the whole repository. Press `F1` to see every action and its key.
+Pass a directory (`.` included) to open exactly that directory as the workspace, or a file to open that file. With no path, or with a file, the workspace is the Git repository around it, else the current directory. The Review view always covers the whole repository. Press `F1` to see every action and its key.
 
 Language servers are optional and installed separately on the machine running sanitty. A server starts when you open the first file of its language; if it is missing, sanitty works without it for the rest of the session, so restart sanitty after installing one.
 
@@ -36,11 +36,12 @@ Language servers are optional and installed separately on the machine running sa
 | --- | --- |
 | Python | `ty` (`uv tool install ty`), plus `ruff` (`uv tool install ruff`) for lint warnings and formatting. When `ty` is not installed, sanitty uses the first of `basedpyright-langserver`, `pyright-langserver` and `pylsp` it finds. |
 | Rust | `rust-analyzer` (`rustup component add rust-analyzer`). |
+| Mojo | `mojo-lsp-server`, which comes with Mojo (`uv tool install mojo`): the project's `.pixi/envs/default/bin` or `.venv/bin` first, else `PATH`. |
 | TypeScript and JavaScript | TypeScript 7 or newer: `node_modules/.bin/tsc` in the workspace (`npm install -D typescript@7`), else `tsc` on `PATH`. Older TypeScript works through `typescript-language-server` on `PATH`. |
 
 ## Default keys
 
-In Recent Files, `Enter` opens the preselected previous file. Copy Line and Check Keys are available in Search Everywhere.
+With the mouse, drag over text in the editor to select and copy it (without line numbers), and use the wheel to scroll; hold `Shift` for your terminal's own selection. In Recent Files, `Enter` opens the preselected previous file. Copy Line and Check Keys are available in Search Everywhere.
 
 | Group | Action | Key |
 | --- | --- | --- |
@@ -72,7 +73,7 @@ In Recent Files, `Enter` opens the preselected previous file. Copy Line and Chec
 | Edit | Duplicate Line | `Alt+D` |
 | | Delete Line | `Alt+Y` |
 | | Undo | `Ctrl+Z` |
-| | Redo | `Alt+Z` |
+| | Redo | `Ctrl+Shift+Z` |
 | | Copy | `Ctrl+C` |
 | | Cut | `Ctrl+X` |
 | | Paste (from sanitty's clipboard) | `Ctrl+V` |

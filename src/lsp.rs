@@ -165,13 +165,37 @@ pub struct Hub {
     clients: HashMap<&'static str, Server>,
     starting: HashSet<&'static str>,
     failed: HashMap<&'static str, String>,
+    /// When each server last stopped, for the ones that stopped recently.
+    stops: HashMap<&'static str, Vec<std::time::Instant>>,
+}
+
+/// A server that stops is started again, unless it stopped this many times
+/// within [`STOP_WINDOW`]: then it is left stopped. One that crashes now and
+/// then keeps coming back; one that crashes on start does not loop.
+const MAX_STOPS: usize = 3;
+const STOP_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What a client is, to tell a restarted server from the one that stopped.
+pub fn client_id(client: &Arc<LspClient>) -> usize {
+    Arc::as_ptr(client) as usize
+}
+
+/// What happened to a server that stopped.
+pub enum Stopped {
+    /// It is being started again.
+    Restarting,
+    /// It stopped too often and is left stopped.
+    GaveUp,
+    /// Not the running client (an older one), so nothing changed.
+    Ignored,
 }
 
 /// The main server's key: TypeScript and JavaScript share one server.
-fn server_key(lang: &str) -> &'static str {
+pub fn server_key(lang: &str) -> &'static str {
     match lang {
         "python" => "python",
         "rust" => "rust",
+        "mojo" => "mojo",
         _ => "ts",
     }
 }
@@ -181,6 +205,7 @@ fn server_keys(lang: &str) -> &'static [&'static str] {
     match server_key(lang) {
         "python" => &["python", "ruff"],
         "rust" => &["rust"],
+        "mojo" => &["mojo"],
         _ => &["ts"],
     }
 }
@@ -213,6 +238,19 @@ fn spec_for(key: &str, root: &Path) -> Option<LspSpec> {
             langs.iter().map(|lang| (*lang).to_string()).collect(),
         ));
     }
+    // Mojo is usually installed per project (pixi, uv or pip), not on PATH.
+    if key == "mojo"
+        && let Some(server) = [".pixi/envs/default/bin", ".venv/bin"]
+            .iter()
+            .map(|dir| root.join(dir).join("mojo-lsp-server"))
+            .find(|path| path.is_file())
+    {
+        return Some(LspSpec::new(
+            server.display().to_string(),
+            Vec::new(),
+            vec!["mojo".to_string()],
+        ));
+    }
     let candidates: &[(&str, &[&str], &[&str])] = match key {
         "ruff" => &[("ruff", &["server"], &["python"])],
         // ty first (Astral, fast, beta); the others are fallbacks.
@@ -223,6 +261,7 @@ fn spec_for(key: &str, root: &Path) -> Option<LspSpec> {
             ("pylsp", &[], &["python"]),
         ],
         "rust" => &[("rust-analyzer", &[], &["rust"])],
+        "mojo" => &[("mojo-lsp-server", &[], &["mojo"])],
         _ => &[(
             "typescript-language-server",
             &["--stdio"],
@@ -431,6 +470,12 @@ impl Hub {
                             }
                         }
                     });
+                    let watched = Arc::clone(&client);
+                    let exit_tx = tx.clone();
+                    tokio::spawn(async move {
+                        watched.closed().await;
+                        let _ = exit_tx.send(Event::LspExited(key, client_id(&watched)));
+                    });
                     let _ = tx.send(Event::LspReady(key, client));
                 }
                 Err(err) => {
@@ -451,6 +496,38 @@ impl Hub {
     pub fn failed(&mut self, key: &'static str, msg: String) {
         self.starting.remove(key);
         self.failed.insert(key, msg);
+    }
+
+    /// Whether the server for `key` was given up on (not found, failed to
+    /// start, or stopped too often).
+    pub fn is_failed(&self, key: &str) -> bool {
+        self.failed.contains_key(key)
+    }
+
+    /// A running server's connection closed: forget it, and say whether it
+    /// should be started again.
+    pub fn stopped(&mut self, key: &'static str, id: usize) -> Stopped {
+        if self
+            .clients
+            .get(key)
+            .is_none_or(|server| client_id(&server.client) != id)
+        {
+            return Stopped::Ignored;
+        }
+        self.clients.remove(key);
+        let now = std::time::Instant::now();
+        let stops = self.stops.entry(key).or_default();
+        stops.retain(|when| now.duration_since(*when) < STOP_WINDOW);
+        stops.push(now);
+        if stops.len() > MAX_STOPS {
+            self.failed.insert(
+                key,
+                format!("The {key} language server keeps stopping; it is left off"),
+            );
+            Stopped::GaveUp
+        } else {
+            Stopped::Restarting
+        }
     }
 
     pub fn is_key(lang: &str, key: &str) -> bool {

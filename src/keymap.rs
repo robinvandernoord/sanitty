@@ -333,7 +333,7 @@ pub const DEFAULTS: &[(&str, Action)] = &[
     ("alt+d", Action::DuplicateLine),
     ("alt+y", Action::DeleteLine),
     ("ctrl+z", Action::Undo),
-    ("alt+z", Action::Redo),
+    ("ctrl+shift+z", Action::Redo),
     ("ctrl+c", Action::Copy),
     ("ctrl+x", Action::Cut),
     ("ctrl+v", Action::Paste),

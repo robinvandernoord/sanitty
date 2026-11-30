@@ -82,6 +82,7 @@ impl App {
                 VirtualText::inline(pos.line, pos.col, "\u{25a0} ", ThemeRole::Muted)
             }));
         }
+        self.editor_area = body;
         let Some(doc) = visible(&mut self.docs, self.active, self.home) else {
             self.render_welcome(frame, body);
             return;
@@ -355,7 +356,18 @@ impl App {
                     };
                     let (errs, warns) = (count_of(Severity::Error), count_of(Severity::Warning));
                     if errs + warns == 0 {
-                        left.push(Span::styled("no problems   ", clean));
+                        // Before the server has said anything, or once it is
+                        // gone, "no problems" would be a guess.
+                        let lang = doc.lsp_lang.filter(|_| doc.table.is_none());
+                        match lang {
+                            Some(lang) if self.lsp.is_failed(crate::lsp::server_key(lang)) => {
+                                left.push(Span::styled("not checked   ", muted));
+                            }
+                            Some(lang) if !self.checked(&doc.path, lang) => {
+                                left.push(Span::styled("checking...   ", muted));
+                            }
+                            _ => left.push(Span::styled("no problems   ", clean)),
+                        }
                     }
                     if errs > 0 {
                         left.push(Span::styled(

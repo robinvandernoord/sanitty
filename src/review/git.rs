@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 use karet_diff::DiffOptions;
@@ -164,6 +165,15 @@ fn colours(
 }
 
 /// Run git in `root` and return what it printed.
+/// The top of the git repository `dir` is in, else `dir` itself.
+pub fn toplevel(dir: &Path) -> PathBuf {
+    git(dir, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(|out| out.trim_end_matches(['\n', '\r']).to_string())
+        .filter(|top| !top.is_empty())
+        .map_or_else(|| dir.to_path_buf(), PathBuf::from)
+}
+
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .arg("-C")
