@@ -23,6 +23,7 @@ use crate::picker::Target;
 
 use super::App;
 use super::Overlay;
+use super::Screen;
 
 impl App {
     /// F8 / Shift+F8: the next problem in this file, else the first one in the
@@ -97,6 +98,33 @@ impl App {
         }
     }
 
+    /// Open CSV/TSV files' problems (sanitty checks those itself) into the
+    /// list the language servers fill, so F8 steps through them across
+    /// files and Problems (Alt+6) lists them. The list holds UTF-16
+    /// columns, as servers report them.
+    pub(super) fn sync_table_problems(&mut self) {
+        for doc in self.docs.iter().filter(|doc| doc.table.is_some()) {
+            let to_utf16 = |pos: LineCol| LineCol::new(pos.line, doc.buffer.line_col_to_utf16(pos));
+            let found: Vec<karet_core::Diagnostic> = doc
+                .diagnostics
+                .iter()
+                .map(|diag| {
+                    let mut diag = diag.clone();
+                    diag.range = karet_core::Range {
+                        start: to_utf16(diag.range.start),
+                        end: to_utf16(diag.range.end),
+                    };
+                    diag
+                })
+                .collect();
+            if found.is_empty() {
+                self.problems.remove(&doc.path);
+            } else if self.problems.get(&doc.path) != Some(&found) {
+                self.problems.insert(doc.path.clone(), found);
+            }
+        }
+    }
+
     /// Launcher items for every reported problem, errors first.
     pub(super) fn problem_items(&self) -> Vec<Item> {
         let mut all: Vec<(&PathBuf, &karet_core::Diagnostic)> = self
@@ -131,11 +159,16 @@ impl App {
             .collect()
     }
 
-    pub(super) fn on_lsp_ready(&mut self, key: &'static str, client: Arc<LspClient>) {
+    pub(super) fn on_lsp_ready(
+        &mut self,
+        key: &'static str,
+        program: String,
+        client: Arc<LspClient>,
+    ) {
         // Servers already running get the edits they have not seen yet
         // first; the new server then opens every document as it is now.
         self.sync_lsp();
-        let server = self.lsp.ready(key, client);
+        let server = self.lsp.ready(key, program, client);
         for doc in &mut self.docs {
             if let Some(lang) = doc.lsp_lang.filter(|lang| lsp::Hub::is_key(lang, key)) {
                 lsp::did_open(
@@ -197,13 +230,22 @@ impl App {
     }
 
     pub(super) fn request_hover(&mut self, popup: bool) {
+        if self.sql_hover(popup) {
+            return;
+        }
         self.sync_lsp();
         let Some(doc) = self.cur() else {
             return;
         };
-        let Some(client) = doc.lsp_lang.and_then(|lang| self.lsp.client(lang)) else {
+        let lang = doc.lsp_lang;
+        let Some(client) = lang.and_then(|lang| self.lsp.client(lang)) else {
+            // Only when asked (Alt+H): the type in the bottom line asks on
+            // every rest of the caret, which must not retry each time.
             if popup {
-                self.status = "No language server for this file".into();
+                self.status = match lang {
+                    Some(lang) => self.lsp.unavailable(lang, &self.root, &self.tx),
+                    None => "No language server for this file type".into(),
+                };
             }
             return;
         };
@@ -214,6 +256,8 @@ impl App {
 
     pub(super) fn request_nav(&mut self, nav: Nav) {
         self.sync_lsp();
+        // The answer is used only while the caret is still here.
+        self.nav_asked = self.here().filter(|_| !self.home);
         let Some(doc) = self.cur() else {
             return;
         };
@@ -235,10 +279,7 @@ impl App {
             return;
         };
         let Some(client) = self.lsp.client(lang) else {
-            self.status = format!(
-                "Language server for {lang} is not running ({})",
-                self.lsp.status()
-            );
+            self.status = self.lsp.unavailable(lang, &self.root, &self.tx);
             return;
         };
         let (path, caret16) = (doc.path.clone(), doc.caret_utf16());
@@ -247,6 +288,17 @@ impl App {
     }
 
     pub(super) fn on_locations(&mut self, nav: Nav, locs: Vec<Location>) {
+        // A late answer: the caret or file moved, another view or a popup
+        // is open, or it was answered already. Jumping now would surprise.
+        let asked = self.nav_asked.take();
+        let unchanged = asked.is_some()
+            && asked == self.here()
+            && !self.home
+            && self.screen == Screen::Code
+            && matches!(self.overlay, Overlay::None);
+        if !unchanged {
+            return;
+        }
         self.status.clear();
         let here = self
             .docs
@@ -323,11 +375,11 @@ impl App {
         };
         let servers = self.lsp.running(lang);
         if servers.is_empty() {
-            self.status = "The language server is not running yet".into();
+            self.status = self.lsp.unavailable(lang, &self.root, &self.tx);
             return;
         }
         let indentation = karet_lsp::Indentation {
-            tab_size: 4,
+            tab_size: u32::try_from(crate::settings::get().editor.tab_size).unwrap_or(4),
             insert_spaces: !doc.buffer.text().lines().any(|line| line.starts_with('\t')),
         };
         lsp::format(
@@ -455,6 +507,8 @@ impl App {
                     .collect();
                 if doc.apply_edits(edits) {
                     files += 1;
+                } else {
+                    failed += 1;
                 }
             }
         }
@@ -466,7 +520,7 @@ impl App {
         let mut notes = Vec::new();
         if failed > 0 {
             notes.push(format!(
-                " ({failed} file(s) could not be opened, not renamed there)"
+                " ({failed} file(s) could not be opened or changed, not renamed there)"
             ));
         }
         if skipped > 0 {

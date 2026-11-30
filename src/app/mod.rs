@@ -25,13 +25,16 @@ use crate::keymap::Keymap;
 use crate::lsp;
 use crate::picker::Kind;
 use crate::picker::Picker;
+use crate::util::plural_word as plural;
 
 mod code;
 mod completion;
+mod database;
 mod input;
 mod mouse;
 mod navigate;
 mod review;
+mod terminal;
 mod view;
 
 pub(crate) use view::doc_lines;
@@ -58,14 +61,25 @@ enum Overlay {
     KeyCheck(KeyCheck),
     /// Quick documentation (Alt+H): the hover text under the caret.
     Doc(String),
+    /// The result of Run SQL from a file, over the code.
+    DbResult(crate::database::grid::Grid),
+    /// SQL from a file that writes, shown before it runs.
+    DbConfirm(crate::database::confirm::Confirm),
+}
+
+/// The full-screen view on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen {
+    Code,
+    Review,
+    Database,
+    Terminal,
 }
 
 /// Something the app asks the main loop to do after handling an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Quit,
-    /// Suspend into a shell (Alt+T) and come back.
-    Shell,
 }
 
 pub struct App {
@@ -127,9 +141,23 @@ pub struct App {
     search_gen: Arc<AtomicU64>,
     /// The Review view's state, kept while switching back to the code.
     review: Option<crate::review::Review>,
-    /// The Review view is on screen.
-    in_review: bool,
-    /// Where the editor was last drawn, for mouse clicks.
+    /// Which view is on screen.
+    screen: Screen,
+    /// The Database view's state, kept while switching back to the code.
+    database: Option<crate::database::Database>,
+    /// The file (and home screen) to go back to when leaving it.
+    db_return: Option<(Option<PathBuf>, bool)>,
+    /// The query editor's file, once connected.
+    db_scratch: Option<PathBuf>,
+    /// The Terminal view's shell, kept running while it is off screen.
+    shell: Option<crate::shell::Shell>,
+    /// The view the Terminal view was opened from, to go back to.
+    terminal_return: Screen,
+    /// Where the last jump (definition, usages, implementation) was asked
+    /// from: its answer only counts while the caret is still there.
+    nav_asked: Option<(PathBuf, LineCol)>,
+    /// Where the editor was last drawn, for popups at its caret and mouse
+    /// clicks.
     editor_area: ratatui::layout::Rect,
     /// Where a mouse drag in the editor started.
     drag: Option<LineCol>,
@@ -141,12 +169,9 @@ pub struct App {
 
 impl App {
     pub fn new(root: PathBuf, tx: UnboundedSender<Event>) -> Self {
-        let (keymap, problems) = Keymap::load();
-        let theme = crate::config_dir()
-            .map(|dir| dir.join("theme.json"))
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|json| Theme::load_vscode(&json).ok())
-            .unwrap_or_else(Theme::dark);
+        let (keymap, mut problems) = Keymap::load();
+        problems.extend(crate::settings::load());
+        let theme = Theme::dark();
         Self {
             root,
             docs: Vec::new(),
@@ -181,11 +206,25 @@ impl App {
             search_gen: Arc::new(AtomicU64::new(0)),
             request: None,
             review: None,
-            in_review: false,
+            screen: Screen::Code,
+            database: None,
+            db_return: None,
+            db_scratch: None,
             editor_area: ratatui::layout::Rect::default(),
             drag: None,
+            nav_asked: None,
+            shell: None,
+            terminal_return: Screen::Code,
             enhanced_keys: false,
         }
+    }
+
+    fn in_review(&self) -> bool {
+        self.screen == Screen::Review
+    }
+
+    fn in_db(&self) -> bool {
+        self.screen == Screen::Database
     }
 
     fn doc(&mut self) -> Option<&mut Doc> {
@@ -224,26 +263,19 @@ impl App {
                 self.refresh_completion();
             }
             Event::Completions(generation, answer) => self.on_completions(generation, answer),
-            Event::ReviewSources(sources) => {
-                if let Some(review) = &mut self.review {
-                    review.pick(sources);
-                }
-            }
-            Event::ReviewChoices(result) => {
-                if let Some(review) = &mut self.review {
-                    let outcome = review.choices(result);
-                    self.review_outcome(outcome);
-                }
-            }
-            Event::ReviewLoaded(result) => {
-                if let Some(review) = &mut self.review {
-                    review.loaded(result);
-                }
-            }
+            event @ (Event::ReviewSources(..)
+            | Event::ReviewChoices(..)
+            | Event::ReviewLoaded(..)) => self.review_event(event),
+            event @ (Event::DbFound(..)
+            | Event::DbConnected(..)
+            | Event::DbSchema(..)
+            | Event::DbResult(..)) => self.db_event(event),
             Event::CompletionResolved(list, index, item) => {
                 self.on_completion_resolved(list, index, item);
             }
-            Event::Term(_) => {}
+            // Other terminal events, and the shell printing something (or
+            // exiting): nothing to do, the next draw shows it.
+            Event::Term(_) | Event::ShellOutput => {}
             Event::Files(files) => {
                 self.files = files;
                 let items = self.file_items();
@@ -254,12 +286,11 @@ impl App {
                 }
             }
             Event::Status(text) => self.status = text,
-            Event::LspReady(key, client) => self.on_lsp_ready(key, client),
-            Event::LspFailed(key, msg) => {
-                if !msg.is_empty() {
-                    self.status.clone_from(&msg);
+            Event::LspReady(key, program, client) => self.on_lsp_ready(key, program, client),
+            Event::LspFailed(key, failure) => {
+                if let Some(msg) = self.lsp.failed(key, failure) {
+                    self.status = msg;
                 }
-                self.lsp.failed(key, msg);
             }
             Event::LspExited(key, id) => self.on_lsp_exited(key, id),
             Event::Diagnostics(key, path, version, related, diags) => {
@@ -280,6 +311,7 @@ impl App {
             }
             Event::Tick => {
                 self.sync_lsp();
+                self.sync_table_problems();
                 self.auto_hover();
             }
             Event::Semantic(path, version, tokens) => {
@@ -368,14 +400,6 @@ impl App {
         } else {
             self.problems.insert(path.to_path_buf(), merged);
         }
-    }
-
-    /// Whether the main server for an open file has reported on it, so
-    /// "no problems" means something.
-    pub(super) fn checked(&self, path: &Path, lang: &str) -> bool {
-        self.problem_parts
-            .get(path)
-            .is_some_and(|parts| parts.contains_key(lsp::server_key(lang)))
     }
 
     fn on_diagnostics(
@@ -489,14 +513,6 @@ impl App {
 /// used alongside other parts of `App` (the find bar, the status line).
 fn visible(docs: &mut [Doc], active: usize, home: bool) -> Option<&mut Doc> {
     if home { None } else { docs.get_mut(active) }
-}
-
-fn plural(count: usize, word: &str) -> String {
-    if count == 1 {
-        word.to_string()
-    } else {
-        format!("{word}s")
-    }
 }
 
 fn file_name(path: &Path) -> String {

@@ -27,6 +27,7 @@ use crate::picker::Target;
 use super::App;
 use super::Overlay;
 use super::Request;
+use super::database::InView;
 use super::file_name;
 use super::parent_dir;
 use super::save_keycheck;
@@ -34,7 +35,13 @@ use super::visible;
 
 impl App {
     pub(super) fn on_paste(&mut self, text: &str) {
-        if self.in_review && matches!(self.overlay, Overlay::None) {
+        if self.terminal_paste(text) {
+            return;
+        }
+        if self.db_paste(text) {
+            return;
+        }
+        if self.in_review() && matches!(self.overlay, Overlay::None) {
             if let Some(review) = &mut self.review {
                 review.paste(text);
             }
@@ -50,7 +57,11 @@ impl App {
             }
             Overlay::None => {
                 if let Some(doc) = self.doc() {
-                    doc.type_text(&text);
+                    if doc.multi() {
+                        doc.paste_each(&text);
+                    } else {
+                        doc.type_text(&text);
+                    }
                 }
             }
             _ => {}
@@ -69,7 +80,16 @@ impl App {
         self.status.clear();
         self.armed = self.confirm.take();
         let action = self.keymap.lookup(&key);
+        if self.terminal_key(&key, action) {
+            return;
+        }
         if self.review_key(&key, action) {
+            return;
+        }
+        if self.db_key(&key, action) {
+            return;
+        }
+        if self.db_overlay_key(&key, action) {
             return;
         }
         if self.completion_key(&key, action) {
@@ -137,7 +157,7 @@ impl App {
                 self.find_overlay_key(key, action);
                 true
             }
-            Overlay::KeyCheck(_) => true,
+            Overlay::KeyCheck(_) | Overlay::DbResult(_) | Overlay::DbConfirm(_) => true,
             // Any key closes the documentation popup; only Esc is used up by it.
             Overlay::Doc(_) => {
                 self.overlay = Overlay::None;
@@ -206,7 +226,11 @@ impl App {
                 self.request_rename(path, pos, name);
             }
             KeyCode::Backspace => crate::picker::erase(text, key),
-            KeyCode::Char(chr) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(chr)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 text.push(chr);
             }
             _ => {}
@@ -239,8 +263,13 @@ impl App {
             find::Outcome::Handled => {}
             find::Outcome::Close => self.close_overlay(),
             // Not a find key: global actions still work, typing does not.
+            // One that goes to another file or view closes the bar first:
+            // its matches belong to this file.
             find::Outcome::Ignored => {
                 if let Some(action) = action {
+                    if leaves_overlay(action) {
+                        self.close_overlay();
+                    }
                     self.run(action);
                 }
             }
@@ -274,7 +303,7 @@ impl App {
         match key.code {
             KeyCode::Esc => doc.state.collapse_to_primary(),
             KeyCode::Enter => doc.newline(),
-            KeyCode::Tab => doc.type_text("    "),
+            KeyCode::Tab => doc.type_text(&" ".repeat(crate::settings::get().editor.tab_size)),
             // Ctrl or Alt: the word before the caret.
             KeyCode::Backspace => doc.backspace(ctrl || alt),
             KeyCode::Delete => doc.delete(ctrl),
@@ -284,14 +313,21 @@ impl App {
             }
             _ => {}
         }
-        if let Some(doc) = self.doc()
-            && doc.state.selection_range().is_some_and(Range::is_empty)
-        {
-            doc.state.clear_selection();
-        }
     }
 
     pub(super) fn run(&mut self, action: Action) {
+        // In the Database view, editing and SQL help work, going elsewhere
+        // leaves it, and code-only features say they do not apply.
+        if self.in_db() {
+            match Self::in_db_view(action) {
+                InView::Keep => {}
+                InView::Leave => self.leave_database(),
+                InView::Unavailable => {
+                    self.status = format!("{} does not work in the Database view", action.label());
+                    return;
+                }
+            }
+        }
         match action {
             Action::None => {}
             Action::Quit => self.quit_or_warn(),
@@ -309,7 +345,12 @@ impl App {
             Action::Find | Action::Replace => self.open_find_bar(action == Action::Replace),
             Action::FindNext | Action::FindPrev => self.find_step(action == Action::FindNext),
             Action::RecentFiles => self.show_recent_files(),
-            Action::Review => self.toggle_review(),
+            Action::Review => {
+                self.leave_database();
+                self.toggle_review();
+            }
+            Action::Database => self.toggle_database(),
+            Action::RunSql => self.run_query(),
             Action::ToggleExplorer => self.open_tree(),
             Action::GotoDefinition => self.request_nav(Nav::Definition),
             Action::QuickDoc => self.request_hover(true),
@@ -322,6 +363,12 @@ impl App {
             Action::Rename => self.start_rename_overlay(),
             Action::DuplicateLine => self.with_doc(Doc::duplicate_line),
             Action::DeleteLine => self.with_doc(Doc::delete_line),
+            Action::AddCaretAbove
+            | Action::AddCaretBelow
+            | Action::AddNextOccurrence
+            | Action::RemoveLastCaret
+            | Action::SelectAllOccurrences
+            | Action::CaretsAtLineEnds => self.caret_action(action),
             Action::ToggleComment => self.with_doc(Doc::toggle_comment),
             Action::Reformat => self.reformat(),
             Action::Complete => self.start_completion(),
@@ -360,26 +407,65 @@ impl App {
                     self.open(&path, Some(pos));
                 }
             }
-            Action::Shell => self.request = Some(Request::Shell),
+            Action::Shell => self.toggle_terminal(),
+        }
+    }
+
+    /// Adding and removing carets (multi-caret editing).
+    fn caret_action(&mut self, action: Action) {
+        match action {
+            Action::AddCaretAbove => self.with_doc(|doc| doc.state.add_caret_above(&doc.buffer)),
+            Action::AddCaretBelow => self.with_doc(|doc| doc.state.add_caret_below(&doc.buffer)),
+            Action::AddNextOccurrence => {
+                self.with_doc(|doc| doc.state.add_next_occurrence(&doc.buffer));
+            }
+            Action::RemoveLastCaret => {
+                let undone = self
+                    .doc()
+                    .is_some_and(|doc| doc.state.undo_caret_operation(&doc.buffer));
+                if !undone && self.cur().is_some() {
+                    self.status = "No caret to remove".into();
+                }
+            }
+            Action::SelectAllOccurrences => {
+                self.with_doc(|doc| doc.state.select_all_occurrences(&doc.buffer));
+            }
+            Action::CaretsAtLineEnds => {
+                self.with_doc(|doc| doc.state.add_cursors_to_line_ends(&doc.buffer));
+            }
+            _ => {}
         }
     }
 
     fn quit_or_warn(&mut self) {
+        // The Database view's query is saved, not warned about.
+        self.save_scratch();
         let dirty: Vec<String> = self
             .docs
             .iter()
             .filter(|doc| doc.buffer.is_dirty())
             .map(|doc| self.rel(&doc.path).display().to_string())
             .collect();
-        if dirty.is_empty() || self.armed == Some(Action::Quit) {
+        // A program still running in the Terminal view would be stopped.
+        let running = self.shell.as_ref().and_then(crate::shell::Shell::running);
+        if (dirty.is_empty() && running.is_none()) || self.armed == Some(Action::Quit) {
             self.request = Some(Request::Quit);
-        } else {
-            self.status = format!(
-                "Unsaved: {}. Press quit again to discard.",
-                dirty.join(", ")
-            );
-            self.confirm = Some(Action::Quit);
+            return;
         }
+        let mut parts = Vec::new();
+        if !dirty.is_empty() {
+            parts.push(format!("Unsaved: {}", dirty.join(", ")));
+        }
+        if let Some(program) = &running {
+            parts.push(format!("Still running in the terminal: {program}"));
+        }
+        let what = match (dirty.is_empty(), running.is_none()) {
+            (false, true) => "discard",
+            (true, false) => "stop it",
+            _ => "discard and stop it",
+        };
+        self.status = format!("{}. Press quit again to {what}.", parts.join(". "));
+        self.confirm = Some(Action::Quit);
     }
 
     fn search_in_files(&mut self) {
@@ -481,6 +567,10 @@ impl App {
     fn paste_clipboard(&mut self) {
         let text = self.clipboard.clone();
         let Some(doc) = self.doc() else { return };
+        if doc.multi() {
+            doc.paste_each(&text);
+            return;
+        }
         let caret = doc.caret();
         // A whole-line copy pastes above the current line, as in PyCharm.
         if text.ends_with('\n') && doc.state.selection_range().is_none_or(Range::is_empty) {
@@ -520,13 +610,20 @@ impl App {
             .insert(closed.path.clone(), closed.lsp_version);
         let closed = closed.path;
         self.status.clear();
-        // Fall back to the most recently used file that is still open.
-        self.active = self
+        // Fall back to the most recently used file that is still open; with
+        // none left, the home screen (the Database view's query file stays
+        // open, but is not one of yours).
+        if let Some(idx) = self
             .recent
             .iter()
             .filter(|path| **path != closed)
             .find_map(|path| self.docs.iter().position(|doc| doc.path == *path))
-            .unwrap_or(0);
+        {
+            self.active = idx;
+        } else {
+            self.active = 0;
+            self.home = !self.docs.is_empty();
+        }
     }
 
     fn open_previous_file(&mut self) {
@@ -554,6 +651,7 @@ fn leaves_overlay(action: Action) -> bool {
             | Action::SearchInFiles
             | Action::RecentFiles
             | Action::Review
+            | Action::Database
             | Action::Shell
             | Action::AllKeys
             | Action::Quit

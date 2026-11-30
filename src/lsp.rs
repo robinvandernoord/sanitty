@@ -1,8 +1,14 @@
 //! Language servers, started lazily the first time a file of their language
 //! opens: one main server per language (hover, navigation, colours, problems)
-//! plus, for Python, ruff as a linter (problems only). All requests run on tokio
-//! tasks and report back to the app loop as [`Event`]s, so the UI never blocks
-//! on a server.
+//! plus linters (problems only), such as ruff for Python. Which servers exist
+//! is in [`registry`]. All requests run on tokio tasks and report back to the
+//! app loop as [`Event`]s, so the UI never blocks on a server.
+
+mod registry;
+
+pub use registry::Registry;
+use registry::Resolver;
+pub use registry::registry;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -23,6 +29,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::Event;
+use crate::util::on_path;
 
 /// Which list a location response belongs to.
 #[derive(Clone, Copy, Debug)]
@@ -160,15 +167,6 @@ impl Server {
     }
 }
 
-#[derive(Default)]
-pub struct Hub {
-    clients: HashMap<&'static str, Server>,
-    starting: HashSet<&'static str>,
-    failed: HashMap<&'static str, String>,
-    /// When each server last stopped, for the ones that stopped recently.
-    stops: HashMap<&'static str, Vec<std::time::Instant>>,
-}
-
 /// A server that stops is started again, unless it stopped this many times
 /// within [`STOP_WINDOW`]: then it is left stopped. One that crashes now and
 /// then keeps coming back; one that crashes on start does not loop.
@@ -190,109 +188,245 @@ pub enum Stopped {
     Ignored,
 }
 
-/// The main server's key: TypeScript and JavaScript share one server.
-pub fn server_key(lang: &str) -> &'static str {
-    match lang {
-        "python" => "python",
-        "rust" => "rust",
-        "mojo" => "mojo",
-        _ => "ts",
-    }
+/// The state of a language's main server, for the top bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Health {
+    Running,
+    Starting,
+    /// None installed (or none that runs).
+    Missing,
+    /// Found, but it would not start.
+    Failed,
 }
 
-/// Every server for a language: the main one first, then linters.
-fn server_keys(lang: &str) -> &'static [&'static str] {
-    match server_key(lang) {
-        "python" => &["python", "ruff"],
-        "rust" => &["rust"],
-        "mojo" => &["mojo"],
-        _ => &["ts"],
-    }
+/// Why a server is not running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// No working program found.
+    Missing,
+    /// Found, but it would not start: why.
+    Broken(String),
+}
+
+/// A language's main server by name, for messages: "Rust", "Python".
+pub fn server_label(lang: &'static str) -> &'static str {
+    registry().main(lang).map_or(lang, |def| def.label)
 }
 
 /// Linters only report problems; their absence is not worth a message.
 pub fn is_linter(key: &str) -> bool {
-    key == "ruff"
+    registry().server(key).is_some_and(|def| def.linter)
 }
 
-fn on_path(cmd: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file()))
+/// `lang`'s main server's key.
+fn main_key(lang: &str) -> Option<&'static str> {
+    registry().main(lang).map(|def| def.key)
+}
+
+#[derive(Default)]
+pub struct Hub {
+    clients: HashMap<&'static str, Server>,
+    /// The program each running server is (`ty`, `rust-analyzer`), for the
+    /// top bar: the keys only say which language a server is for.
+    names: HashMap<&'static str, String>,
+    starting: HashSet<&'static str>,
+    failed: HashMap<&'static str, Failure>,
+    /// When each server last stopped, for the ones that stopped recently.
+    stops: HashMap<&'static str, Vec<std::time::Instant>>,
+}
+
+/// The project's Python environment, the first of:
+/// 1. `VIRTUAL_ENV` (an activated venv);
+/// 2. `UV_PROJECT_ENVIRONMENT` (where uv keeps it; relative to the workspace);
+/// 3. the one directory directly in the workspace root that is a venv,
+///    whatever its name;
+/// 4. `.venv`, then `venv`, when that finds none or several (and with
+///    several but neither name, the first by name).
+///
+/// A venv is a directory with a `pyvenv.cfg`.
+pub fn project_venv(root: &Path) -> Option<PathBuf> {
+    let from_env = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(|value| root.join(value))
+            .filter(|dir| is_venv(dir))
+    };
+    from_env("VIRTUAL_ENV")
+        .or_else(|| from_env("UV_PROJECT_ENVIRONMENT"))
+        .or_else(|| venv_in(root))
+}
+
+fn is_venv(dir: &Path) -> bool {
+    dir.join("pyvenv.cfg").is_file()
+}
+
+/// The venv directly in `root` (see [`project_venv`], steps 3 and 4).
+fn venv_in(root: &Path) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(root).map_or_default(|entries| {
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|dir| is_venv(dir))
+            .collect()
+    });
+    found.sort();
+    if let [only] = found.as_slice() {
+        return Some(only.clone());
+    }
+    [".venv", "venv"]
+        .iter()
+        .map(|name| root.join(name))
+        .find(|dir| is_venv(dir))
+        .or_else(|| found.into_iter().next())
+}
+
+/// A server started in `venv`, as `activate` would: `VIRTUAL_ENV` set and
+/// its `bin` first on PATH, through `env` (the spec has no environment of
+/// its own).
+fn in_venv(venv: &Path, program: &str, args: Vec<String>, langs: Vec<String>) -> LspSpec {
+    let bin = venv.join("bin");
+    let path = std::env::var_os("PATH").map_or_else(
+        || bin.display().to_string(),
+        |path| format!("{}:{}", bin.display(), path.to_string_lossy()),
+    );
+    let mut command = vec![
+        format!("VIRTUAL_ENV={}", venv.display()),
+        format!("PATH={path}"),
+        program.to_string(),
+    ];
+    command.extend(args);
+    LspSpec::new("env", command, langs)
+}
+
+/// The server a spec starts, for messages: the program `env` runs, when it
+/// runs in a venv.
+fn program_name(spec: &LspSpec) -> String {
+    if spec.command == "env" {
+        spec.args
+            .iter()
+            .find(|arg| !arg.contains('='))
+            .cloned()
+            .unwrap_or_else(|| spec.command.clone())
+    } else {
+        spec.command.clone()
+    }
 }
 
 /// The first installed server for a key.
 fn spec_for(key: &str, root: &Path) -> Option<LspSpec> {
-    // TypeScript 7 (the native rewrite) has its own server: `tsc --lsp`.
-    if key == "ts"
-        && let Some(tsc) = native_tsc(root)
-    {
-        let langs = [
-            "typescript",
-            "typescriptreact",
-            "javascript",
-            "javascriptreact",
-        ];
+    let def = registry().server(key)?;
+    let langs: Vec<String> = def.languages().iter().map(ToString::to_string).collect();
+    match &def.resolver {
+        Resolver::TypeScript => typescript_spec(root, langs),
+        Resolver::Mojo => {
+            let program = [".pixi/envs/default/bin", ".venv/bin"]
+                .iter()
+                .map(|dir| root.join(dir).join("mojo-lsp-server"))
+                .find(|path| path.is_file())
+                .map(|path| path.display().to_string())
+                .or_else(|| find_program("mojo-lsp-server"))?;
+            Some(LspSpec::new(program, Vec::new(), langs))
+        }
+        Resolver::Python => {
+            // The preferred Python server (ty unless the settings say
+            // otherwise), then the others in the usual order.
+            let candidates: Vec<_> = crate::settings::get()
+                .python
+                .server
+                .order()
+                .into_iter()
+                .map(crate::settings::PythonServer::command)
+                .collect();
+            first_installed(&candidates, project_venv(root).as_deref(), &langs)
+        }
+        Resolver::Ruff => first_installed(
+            &[("ruff", &["server"])],
+            project_venv(root).as_deref(),
+            &langs,
+        ),
+        Resolver::Command {
+            command,
+            args,
+            init_options,
+        } => {
+            let program = find_program(command)?;
+            let probed = Path::new(command)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| PROBED.contains(&name));
+            if probed && !runs(Path::new(&program)) {
+                crate::debug_log(&format!("{program} is installed but does not run; skipped"));
+                return None;
+            }
+            Some(
+                LspSpec::new(program, args.clone(), langs)
+                    .with_initialization_options(init_options.clone()),
+            )
+        }
+    }
+}
+
+/// A configured command as a program to run: a path (`~/` is the home
+/// directory) if it exists, a name if it is on PATH.
+fn find_program(command: &str) -> Option<String> {
+    if command.contains('/') {
+        let path = match command.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir()?.join(rest),
+            None => PathBuf::from(command),
+        };
+        return path.is_file().then(|| path.display().to_string());
+    }
+    on_path(command).then(|| command.to_string())
+}
+
+/// The first of `candidates` that is installed and runs. With a `venv` (the
+/// Python servers) one installed there (`uv add --dev ty`) wins over one on
+/// PATH, and either way the server gets that environment, so it resolves
+/// the project's imports.
+fn first_installed(
+    candidates: &[(&str, &[&str])],
+    venv: Option<&Path>,
+    langs: &[String],
+) -> Option<LspSpec> {
+    candidates.iter().find_map(|(cmd, args)| {
+        let program = venv
+            .map(|venv| venv.join("bin").join(cmd))
+            .filter(|path| path.is_file())
+            .map(|path| path.display().to_string())
+            .or_else(|| on_path(cmd).then(|| (*cmd).to_string()))?;
+        if PROBED.contains(cmd) && !runs(Path::new(&program)) {
+            crate::debug_log(&format!("{program} is installed but does not run; skipped"));
+            return None;
+        }
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        Some(match venv {
+            Some(venv) => in_venv(venv, &program, args, langs.to_vec()),
+            None => LspSpec::new(program, args, langs.to_vec()),
+        })
+    })
+}
+
+/// TypeScript 7's own server (`tsc --lsp`), else typescript-language-server.
+fn typescript_spec(root: &Path, langs: Vec<String>) -> Option<LspSpec> {
+    if let Some(tsc) = native_tsc(root) {
         return Some(LspSpec::new(
             tsc.display().to_string(),
             vec!["--lsp".into(), "--stdio".into()],
-            langs.iter().map(|lang| (*lang).to_string()).collect(),
+            langs,
         ));
     }
-    // Mojo is usually installed per project (pixi, uv or pip), not on PATH.
-    if key == "mojo"
-        && let Some(server) = [".pixi/envs/default/bin", ".venv/bin"]
-            .iter()
-            .map(|dir| root.join(dir).join("mojo-lsp-server"))
-            .find(|path| path.is_file())
-    {
-        return Some(LspSpec::new(
-            server.display().to_string(),
-            Vec::new(),
-            vec!["mojo".to_string()],
-        ));
-    }
-    let candidates: &[(&str, &[&str], &[&str])] = match key {
-        "ruff" => &[("ruff", &["server"], &["python"])],
-        // ty first (Astral, fast, beta); the others are fallbacks.
-        "python" => &[
-            ("ty", &["server"], &["python"]),
-            ("basedpyright-langserver", &["--stdio"], &["python"]),
-            ("pyright-langserver", &["--stdio"], &["python"]),
-            ("pylsp", &[], &["python"]),
-        ],
-        "rust" => &[("rust-analyzer", &[], &["rust"])],
-        "mojo" => &[("mojo-lsp-server", &[], &["mojo"])],
-        _ => &[(
-            "typescript-language-server",
-            &["--stdio"],
-            &[
-                "typescript",
-                "typescriptreact",
-                "javascript",
-                "javascriptreact",
-            ],
-        )],
-    };
-    let spec = candidates
-        .iter()
-        .find(|(cmd, _, _)| on_path(cmd))
-        .map(|(cmd, args, langs)| {
-            LspSpec::new(
-                *cmd,
-                args.iter().map(|arg| (*arg).to_string()).collect(),
-                langs.iter().map(|lang| (*lang).to_string()).collect(),
-            )
-        })?;
-    if spec.command == "typescript-language-server" {
-        // It needs TypeScript itself, and only looks in the project's
-        // node_modules. Projects without one (own bundler, no package.json)
-        // use a global install, which it must be pointed at.
-        let tsserver = find_tsserver(root);
-        return Some(spec.with_initialization_options(
-            tsserver.map(|path| serde_json::json!({ "tsserver": { "path": path } })),
-        ));
-    }
-    Some(spec)
+    let spec = first_installed(
+        &[("typescript-language-server", &["--stdio"])],
+        None,
+        &langs,
+    )?;
+    // It needs TypeScript itself, and only looks in the project's
+    // node_modules. Projects without one (own bundler, no package.json) use a
+    // global install, which it must be pointed at.
+    let tsserver = find_tsserver(root);
+    Some(spec.with_initialization_options(
+        tsserver.map(|path| serde_json::json!({ "tsserver": { "path": path } })),
+    ))
 }
 
 /// A `tsc` of version 7 or later (which serves LSP): the project's own, else
@@ -321,6 +455,31 @@ fn native_tsc(root: &Path) -> Option<PathBuf> {
 /// What `<program> --version` prints, or `None` if it fails or takes longer
 /// than a few seconds (it is then killed).
 fn version_output(program: &Path) -> Option<String> {
+    run_version(program)?.1
+}
+
+/// Servers that answer `--version`, so a broken install can be told apart
+/// from a working one before it is started. rustup puts a `rust-analyzer`
+/// in `~/.cargo/bin` even without the component, and a venv's tools stop
+/// working when its Python goes away; both are on PATH but do not run.
+/// (pyright's servers are left out: their `--version` is not relied on.)
+const PROBED: &[&str] = &[
+    "rust-analyzer",
+    "ty",
+    "ruff",
+    "pylsp",
+    "typescript-language-server",
+];
+
+/// Whether `<program> --version` exits successfully within a few seconds.
+fn runs(program: &Path) -> bool {
+    run_version(program).is_some_and(|(success, _)| success)
+}
+
+/// Run `<program> --version`: whether it exited successfully, and what it
+/// printed (`None` if that was not read within a few seconds; it is then
+/// killed). `None` overall if it cannot be started.
+fn run_version(program: &Path) -> Option<(bool, Option<String>)> {
     use std::io::Read;
     use std::process::Command;
     use std::process::Stdio;
@@ -341,9 +500,11 @@ fn version_output(program: &Path) -> Option<String> {
         let _ = done.send(read);
     });
     let read = output.recv_timeout(std::time::Duration::from_secs(5));
+    // Killing one that already exited does nothing; `wait` then gives its
+    // own status. One still running at the deadline counts as failed.
     let _ = child.kill();
-    let _ = child.wait();
-    read.ok()?.ok()
+    let success = child.wait().is_ok_and(|status| status.success());
+    Some((success, read.ok().and_then(Result::ok)))
 }
 
 /// `typescript/lib/tsserver.js`: the project's own, else a global install
@@ -367,52 +528,103 @@ fn find_tsserver(root: &Path) -> Option<PathBuf> {
 impl Hub {
     /// The main server for `lang`.
     pub fn client(&self, lang: &str) -> Option<Server> {
-        self.clients.get(server_key(lang)).cloned()
+        self.clients.get(main_key(lang)?).cloned()
     }
 
     /// Every running server for `lang` (main and linters), with its key.
     pub fn running(&self, lang: &str) -> Vec<(&'static str, Server)> {
-        server_keys(lang)
-            .iter()
-            .filter_map(|key| Some((*key, self.clients.get(key)?.clone())))
+        registry()
+            .keys(lang)
+            .into_iter()
+            .filter_map(|key| Some((key, self.clients.get(key)?.clone())))
             .collect()
     }
 
-    /// Any running main server, for workspace-wide queries with no file open.
+    /// A running main server, for workspace-wide queries with no file open:
+    /// the first in the registry's order, so always the same one.
     pub fn any_client(&self) -> Option<Server> {
-        self.clients
-            .iter()
-            .find(|(key, _)| !is_linter(key))
-            .map(|(_, client)| client.clone())
+        registry()
+            .mains()
+            .find_map(|def| self.clients.get(def.key).cloned())
+    }
+
+    /// How `lang`'s main server is doing; `None` before it is first looked for
+    /// (or when no server serves `lang`).
+    pub fn health(&self, lang: &str) -> Option<Health> {
+        let key = main_key(lang)?;
+        if self.clients.contains_key(key) {
+            Some(Health::Running)
+        } else if self.starting.contains(key) {
+            Some(Health::Starting)
+        } else {
+            self.failed.get(key).map(|failure| match failure {
+                Failure::Missing => Health::Missing,
+                Failure::Broken(_) => Health::Failed,
+            })
+        }
     }
 
     pub fn status(&self) -> String {
-        let mut parts: Vec<String> = self.clients.keys().map(|key| (*key).to_string()).collect();
+        // Running servers by program; starting and failed ones by key, as
+        // which program it will be is not known yet. A missing linter is
+        // not worth mentioning.
+        let mut parts: Vec<String> = self
+            .clients
+            .keys()
+            .map(|key| {
+                self.names
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| (*key).to_string())
+            })
+            .collect();
         parts.extend(self.starting.iter().map(|key| format!("{key}..")));
         parts.extend(
             self.failed
                 .iter()
-                .filter(|(_, msg)| !msg.is_empty())
-                .map(|(key, _)| format!("{key}!")),
+                .filter(|(key, failure)| **failure != Failure::Missing || !is_linter(key))
+                .map(|(key, failure)| match failure {
+                    Failure::Missing => format!("{key} missing"),
+                    Failure::Broken(_) => format!("{key} failed"),
+                }),
         );
         parts.sort();
         parts.join(" ")
     }
 
-    /// Start the servers for `lang` that are not running or starting yet.
-    pub fn ensure(&mut self, lang: &str, root: &Path, tx: &UnboundedSender<Event>) {
-        for key in server_keys(lang) {
-            self.ensure_key(key, lang, root, tx);
+    /// Why `lang`'s main server cannot answer, for a feature that needs it.
+    /// One that failed is looked for again, so a server installed since
+    /// works without a restart (a failure is otherwise remembered, so it is
+    /// not looked up on every key).
+    pub fn unavailable(&mut self, lang: &str, root: &Path, tx: &UnboundedSender<Event>) -> String {
+        let Some(key) = main_key(lang) else {
+            return format!("No language server serves {lang}");
+        };
+        if self.starting.contains(key) {
+            return format!("The {lang} language server is still starting");
+        }
+        let reason = self
+            .failed
+            .remove(key)
+            .and_then(|failure| message(key, &failure));
+        for key in registry().keys(lang) {
+            self.failed.remove(key);
+        }
+        self.ensure(lang, root, tx);
+        match reason {
+            Some(reason) => format!("{reason}. Looking again..."),
+            None => format!("Starting the {lang} language server..."),
         }
     }
 
-    fn ensure_key(
-        &mut self,
-        key: &'static str,
-        lang: &str,
-        root: &Path,
-        tx: &UnboundedSender<Event>,
-    ) {
+    /// Start the servers for `lang` that are not running or starting yet.
+    pub fn ensure(&mut self, lang: &str, root: &Path, tx: &UnboundedSender<Event>) {
+        for key in registry().keys(lang) {
+            self.ensure_key(key, root, tx);
+        }
+    }
+
+    fn ensure_key(&mut self, key: &'static str, root: &Path, tx: &UnboundedSender<Event>) {
         if self.clients.contains_key(key)
             || self.starting.contains(key)
             || self.failed.contains_key(key)
@@ -422,7 +634,6 @@ impl Hub {
         self.starting.insert(key);
         let root = root.to_path_buf();
         let tx = tx.clone();
-        let lang = lang.to_string();
         tokio::spawn(async move {
             // Finding the server runs programs (`tsc --version`), so it stays
             // off the app loop.
@@ -431,17 +642,11 @@ impl Hub {
                 tokio::task::spawn_blocking(move || spec_for(key, &root)).await
             };
             let Ok(Some(spec)) = found else {
-                // A missing linter is not worth a message (an empty one is
-                // not shown); it is remembered, so it is not looked up again.
-                let msg = if is_linter(key) {
-                    String::new()
-                } else {
-                    format!("No language server found for {lang}")
-                };
-                let _ = tx.send(Event::LspFailed(key, msg));
+                // Remembered, so it is not looked up again.
+                let _ = tx.send(Event::LspFailed(key, Failure::Missing));
                 return;
             };
-            let name = spec.command.clone();
+            let name = program_name(&spec);
             match LspClient::spawn(spec, &root).await {
                 Ok(client) => {
                     let client = Arc::new(client);
@@ -476,36 +681,40 @@ impl Hub {
                         watched.closed().await;
                         let _ = exit_tx.send(Event::LspExited(key, client_id(&watched)));
                     });
-                    let _ = tx.send(Event::LspReady(key, client));
+                    let program = Path::new(&name)
+                        .file_name()
+                        .map_or_else(|| name.clone(), |file| file.to_string_lossy().into_owned());
+                    let _ = tx.send(Event::LspReady(key, program, client));
                 }
                 Err(err) => {
-                    let _ = tx.send(Event::LspFailed(key, format!("{name}: {err}")));
+                    let failure = Failure::Broken(format!("{name}: {err}"));
+                    let _ = tx.send(Event::LspFailed(key, failure));
                 }
             }
         });
     }
 
     /// Take a server that finished starting; returns it, ready for use.
-    pub fn ready(&mut self, key: &'static str, client: Arc<LspClient>) -> Server {
+    pub fn ready(&mut self, key: &'static str, program: String, client: Arc<LspClient>) -> Server {
         self.starting.remove(key);
+        self.names.insert(key, program);
         let server = Server::new(client);
         self.clients.insert(key, server.clone());
         server
     }
 
-    pub fn failed(&mut self, key: &'static str, msg: String) {
+    /// Take a server that could not start; returns what to tell the user,
+    /// if anything.
+    pub fn failed(&mut self, key: &'static str, failure: Failure) -> Option<String> {
         self.starting.remove(key);
-        self.failed.insert(key, msg);
-    }
-
-    /// Whether the server for `key` was given up on (not found, failed to
-    /// start, or stopped too often).
-    pub fn is_failed(&self, key: &str) -> bool {
-        self.failed.contains_key(key)
+        let shown = message(key, &failure);
+        self.failed.insert(key, failure);
+        shown
     }
 
     /// A running server's connection closed: forget it, and say whether it
-    /// should be started again.
+    /// should be started again. One that stopped too often is marked failed,
+    /// which the top bar shows.
     pub fn stopped(&mut self, key: &'static str, id: usize) -> Stopped {
         if self
             .clients
@@ -515,15 +724,14 @@ impl Hub {
             return Stopped::Ignored;
         }
         self.clients.remove(key);
+        self.names.remove(key);
         let now = std::time::Instant::now();
         let stops = self.stops.entry(key).or_default();
         stops.retain(|when| now.duration_since(*when) < STOP_WINDOW);
         stops.push(now);
         if stops.len() > MAX_STOPS {
-            self.failed.insert(
-                key,
-                format!("The {key} language server keeps stopping; it is left off"),
-            );
+            let why = format!("The {key} language server keeps stopping; it is left off");
+            self.failed.insert(key, Failure::Broken(why));
             Stopped::GaveUp
         } else {
             Stopped::Restarting
@@ -531,7 +739,19 @@ impl Hub {
     }
 
     pub fn is_key(lang: &str, key: &str) -> bool {
-        server_keys(lang).contains(&key)
+        registry().keys(lang).contains(&key)
+    }
+}
+
+/// What to say about a failed server: how to install a missing one (a
+/// missing linter is not worth a message), why a broken one stopped.
+fn message(key: &str, failure: &Failure) -> Option<String> {
+    match failure {
+        Failure::Missing => registry()
+            .server(key)
+            .filter(|def| !def.linter)
+            .map(|def| def.missing.clone()),
+        Failure::Broken(why) => Some(why.clone()),
     }
 }
 
@@ -891,3 +1111,67 @@ pub fn describe(loc: &Location, root: &Path) -> (String, String) {
 }
 
 pub type Edit = WorkspaceEdit;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The venv in a workspace: the only one, whatever its name; `.venv` or
+    /// `venv` among several; else the first by name.
+    #[test]
+    fn finds_the_venv_in_the_workspace() -> Result<(), Box<dyn std::error::Error>> {
+        let base = std::env::temp_dir().join(format!("sanitty-venvs-{}", std::process::id()));
+        let make = |root: &Path, names: &[&str]| -> std::io::Result<()> {
+            std::fs::create_dir_all(root)?;
+            for name in names {
+                std::fs::create_dir_all(root.join(name))?;
+                std::fs::write(root.join(name).join("pyvenv.cfg"), "")?;
+            }
+            // Not a venv: no pyvenv.cfg.
+            std::fs::create_dir_all(root.join("src"))
+        };
+        let cases: &[(&str, &[&str], Option<&str>)] = &[
+            ("one", &["env"], Some("env")),
+            ("dotvenv", &["other", ".venv"], Some(".venv")),
+            ("plain", &["other", "venv"], Some("venv")),
+            ("several", &["b-env", "a-env"], Some("a-env")),
+            ("none", &[], None),
+        ];
+        for (case, names, want) in cases {
+            let root = base.join(case);
+            make(&root, names)?;
+            assert_eq!(venv_in(&root), want.map(|name| root.join(name)), "{case}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    /// A server installed in the project's `.venv` is used, and started in
+    /// that environment.
+    #[test]
+    fn python_servers_come_from_the_project_venv() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("sanitty-venv-{}", std::process::id()));
+        let bin = root.join(".venv").join("bin");
+        std::fs::create_dir_all(&bin)?;
+        std::fs::write(root.join(".venv").join("pyvenv.cfg"), "home = /usr/bin\n")?;
+        let ty_path = bin.join("ty");
+        std::fs::write(&ty_path, "#!/bin/sh\n")?;
+        std::fs::set_permissions(&ty_path, std::fs::Permissions::from_mode(0o755))?;
+        if std::env::var_os("VIRTUAL_ENV").is_none() {
+            let spec = spec_for("python", &root).ok_or("no spec")?;
+            assert_eq!(spec.command, "env");
+            let venv = format!("VIRTUAL_ENV={}", root.join(".venv").display());
+            assert!(spec.args.contains(&venv), "{:?}", spec.args);
+            assert!(
+                spec.args
+                    .iter()
+                    .any(|arg| arg.starts_with(&format!("PATH={}:", bin.display())))
+            );
+            assert_eq!(program_name(&spec), ty_path.display().to_string());
+            assert_eq!(spec.args.last().map(String::as_str), Some("server"));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+}

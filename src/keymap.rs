@@ -2,7 +2,7 @@
 //!
 //! One default key per action, built on Alt: T3's terminal claims many Ctrl
 //! keys and may claim more. Only the universal Ctrl keys (copy, cut, paste,
-//! undo, save, select all, find) and `PyCharm`'s F-keys remain. Every default
+//! undo and redo, save, select all, find) and `PyCharm`'s F-keys remain. Every default
 //! arrived in both T3 and Ghostty in the key check (`sanitty --check-keys`).
 //!
 //! Users override bindings in `$XDG_CONFIG_HOME/sanitty/keymap.toml`:
@@ -37,6 +37,8 @@ pub enum Action {
     SearchInFiles,
     RecentFiles,
     Review,
+    Database,
+    RunSql,
     PreviousFile,
     ToggleExplorer,
     AllKeys,
@@ -55,6 +57,12 @@ pub enum Action {
     Rename,
     DuplicateLine,
     DeleteLine,
+    AddCaretAbove,
+    AddCaretBelow,
+    AddNextOccurrence,
+    RemoveLastCaret,
+    SelectAllOccurrences,
+    CaretsAtLineEnds,
     ToggleComment,
     Reformat,
     Complete,
@@ -82,6 +90,11 @@ impl Action {
         (
             Action::Review,
             "Review Changes (diff and comments)",
+            "Navigate",
+        ),
+        (
+            Action::Database,
+            "Database (schema, queries, rows)",
             "Navigate",
         ),
         (Action::PreviousFile, "Switch to Previous File", "Navigate"),
@@ -116,8 +129,31 @@ impl Action {
         (Action::ToggleComment, "Comment with Line Comment", "Code"),
         (Action::Reformat, "Reformat File", "Code"),
         (Action::Complete, "Code Completion", "Code"),
+        (
+            Action::RunSql,
+            "Run SQL (statement under the caret)",
+            "Code",
+        ),
         (Action::DuplicateLine, "Duplicate Line", "Edit"),
         (Action::DeleteLine, "Delete Line", "Edit"),
+        (Action::AddCaretAbove, "Add Caret Above", "Edit"),
+        (Action::AddCaretBelow, "Add Caret Below", "Edit"),
+        (
+            Action::AddNextOccurrence,
+            "Add Next Occurrence (word or selection)",
+            "Edit",
+        ),
+        (Action::RemoveLastCaret, "Remove Last Added Caret", "Edit"),
+        (
+            Action::SelectAllOccurrences,
+            "Select All Occurrences",
+            "Edit",
+        ),
+        (
+            Action::CaretsAtLineEnds,
+            "Carets at Ends of Selected Lines",
+            "Edit",
+        ),
         (Action::Undo, "Undo", "Edit"),
         (Action::Redo, "Redo", "Edit"),
         (Action::Copy, "Copy (quits without a selection)", "Edit"),
@@ -133,7 +169,11 @@ impl Action {
             "Check Keys (which keys reach sanitty)",
             "App",
         ),
-        (Action::Shell, "Shell (suspend to $SHELL)", "App"),
+        (
+            Action::Shell,
+            "Terminal (your shell, inside sanitty)",
+            "App",
+        ),
         (Action::Quit, "Quit", "App"),
     ];
 
@@ -148,6 +188,8 @@ impl Action {
             Action::SearchInFiles => "grep search text project find in path",
             Action::RecentFiles => "recent switcher history",
             Action::Review => "review diff changes git branch compare comments code review",
+            Action::Database => "database db sql postgres mysql sqlite schema tables query",
+            Action::RunSql => "run execute sql query statement database",
             Action::PreviousFile => "previous last file toggle switch back",
             Action::ToggleExplorer => "project tree files sidebar explorer browse",
             Action::AllKeys => "help keys shortcuts keymap keybindings cheat sheet",
@@ -170,6 +212,13 @@ impl Action {
             Action::Complete => "complete completion autocomplete suggest suggestions intellisense",
             Action::DuplicateLine => "duplicate clone copy line",
             Action::DeleteLine => "delete remove kill line",
+            Action::AddCaretAbove | Action::AddCaretBelow => {
+                "multi caret cursor column add above below multiple"
+            }
+            Action::AddNextOccurrence => "multi caret cursor next occurrence select word add",
+            Action::RemoveLastCaret => "multi caret cursor remove unselect undo occurrence",
+            Action::SelectAllOccurrences => "multi caret cursor all occurrences select every",
+            Action::CaretsAtLineEnds => "multi caret cursor line ends selection lines",
             Action::Undo => "undo revert",
             Action::Redo => "redo",
             Action::Copy | Action::CopyLine => "copy clipboard",
@@ -180,7 +229,7 @@ impl Action {
             Action::CloseFile => "close file tab buffer",
             Action::NavBack => "back history previous location",
             Action::NavForward => "forward history next location",
-            Action::Shell => "shell terminal bash console",
+            Action::Shell => "shell terminal bash zsh console command line",
             Action::Quit => "quit exit",
             Action::None => "",
         }
@@ -308,6 +357,7 @@ pub const DEFAULTS: &[(&str, Action)] = &[
     ("alt+g", Action::GotoLine),
     ("alt+e", Action::RecentFiles),
     ("alt+9", Action::Review),
+    ("alt+8", Action::Database),
     ("alt+1", Action::ToggleExplorer),
     ("alt+,", Action::NavBack),
     ("alt+.", Action::NavForward),
@@ -329,10 +379,19 @@ pub const DEFAULTS: &[(&str, Action)] = &[
     ("alt+/", Action::ToggleComment),
     ("alt+l", Action::Reformat),
     ("alt+j", Action::Complete),
+    ("alt+enter", Action::RunSql),
     // Edit
     ("alt+d", Action::DuplicateLine),
     ("alt+y", Action::DeleteLine),
+    ("alt+up", Action::AddCaretAbove),
+    ("alt+down", Action::AddCaretBelow),
+    ("alt+a", Action::AddNextOccurrence),
+    ("alt+u", Action::RemoveLastCaret),
+    ("ctrl+alt+j", Action::SelectAllOccurrences),
+    ("ctrl+alt+g", Action::CaretsAtLineEnds),
     ("ctrl+z", Action::Undo),
+    // Next to undo (Ctrl+Z), as everywhere; in terminals without the kitty
+    // keyboard protocol it arrives as Ctrl+Z.
     ("ctrl+shift+z", Action::Redo),
     ("ctrl+c", Action::Copy),
     ("ctrl+x", Action::Cut),

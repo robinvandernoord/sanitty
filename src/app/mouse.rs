@@ -18,7 +18,7 @@ const WHEEL_ROWS: i32 = 3;
 
 impl App {
     pub(super) fn on_mouse(&mut self, mouse: MouseEvent) {
-        let in_editor = !self.in_review
+        let in_editor = self.screen == super::Screen::Code
             && self.cur().is_some()
             && matches!(self.overlay, Overlay::None | Overlay::Find(_));
         match mouse.kind {

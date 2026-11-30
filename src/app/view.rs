@@ -27,6 +27,7 @@ use super::one_line;
 use super::plural;
 use super::problem_texts;
 use super::visible;
+use crate::util::to_u16;
 
 impl App {
     pub fn render(&mut self, frame: &mut Frame) {
@@ -47,10 +48,29 @@ impl App {
             Constraint::Length(1),
         ])
         .areas(area);
-        if self.in_review
+        if self.screen == super::Screen::Terminal {
+            self.render_terminal(frame, top, body, status);
+            self.render_hints(frame, hints);
+            self.render_overlay(frame, body, find_area);
+            return;
+        }
+        if self.in_review()
             && let Some(review) = &mut self.review
         {
             review.render(frame, top, body, &self.theme);
+        } else if self.in_db()
+            && let Some(view) = &mut self.database
+        {
+            if let Some(query) = view.render(frame, top, body, &self.theme)
+                && self.db_scratch.is_some()
+                && self.cur().map(|doc| &doc.path) == self.db_scratch.as_ref()
+            {
+                self.render_editor(frame, query);
+            }
+            // The view's own popups go over the query editor too.
+            if let Some(view) = &mut self.database {
+                view.render_popup(frame, body, &self.theme);
+            }
         } else {
             self.render_top(frame, top);
             self.render_editor(frame, body);
@@ -60,8 +80,48 @@ impl App {
         self.render_overlay(frame, body, find_area);
     }
 
+    /// The Terminal view: a title, and the shell in the rest. The status
+    /// line is the shell's too unless there is a message to show.
+    fn render_terminal(&mut self, frame: &mut Frame, top: Rect, body: Rect, status: Rect) {
+        let program = self
+            .shell
+            .as_ref()
+            .map_or_else(String::new, |shell| shell.program.clone());
+        let title = format!(" Terminal   {}   {program}", self.root.display());
+        frame.render_widget(
+            Paragraph::new(title).style(crate::styles::bar(&self.theme)),
+            top,
+        );
+        let area = if self.status.is_empty() {
+            Rect {
+                height: body.height + status.height,
+                ..body
+            }
+        } else {
+            frame.render_widget(
+                Paragraph::new(format!(" {}", self.status))
+                    .style(crate::styles::surface(&self.theme)),
+                status,
+            );
+            body
+        };
+        match &mut self.shell {
+            Some(shell) => shell.render(frame, area, &self.theme),
+            None => frame.render_widget(
+                Paragraph::new(Line::styled(
+                    "  No shell is running. Enter starts one.",
+                    self.theme.style(ThemeRole::Muted),
+                )),
+                area,
+            ),
+        }
+    }
+
     /// The current file with its decorations, or the welcome screen.
     fn render_editor(&mut self, frame: &mut Frame, body: Rect) {
+        // Popups at the caret (completion, documentation) need to know
+        // where the editor is: the whole body, or the query pane.
+        self.editor_area = body;
         let mut decorations = match &self.overlay {
             Overlay::Find(find) => find.decorations(),
             _ => Vec::new(),
@@ -82,7 +142,13 @@ impl App {
                 VirtualText::inline(pos.line, pos.col, "\u{25a0} ", ThemeRole::Muted)
             }));
         }
-        self.editor_area = body;
+        // In the Database view the query editor has the caret only while
+        // it has the focus.
+        let focused = matches!(self.overlay, Overlay::None)
+            && (!self.in_db()
+                || self.database.as_ref().is_some_and(|view| {
+                    view.focus == crate::database::Focus::Query && !view.has_popup()
+                }));
         let Some(doc) = visible(&mut self.docs, self.active, self.home) else {
             self.render_welcome(frame, body);
             return;
@@ -94,7 +160,7 @@ impl App {
         }
         let mut editor = Editor::new(&doc.buffer)
             .theme(&self.theme)
-            .focused(matches!(self.overlay, Overlay::None))
+            .focused(focused)
             .cell_caret(true)
             .diagnostics(&doc.diagnostics)
             .decorations(&decorations)
@@ -123,7 +189,10 @@ impl App {
                         .docs
                         .get(self.active)
                         .filter(|doc| !self.home && doc.path == completion.path)
-                        .and_then(|doc| doc.state.primary_caret_cell(body, &doc.buffer, &[]))
+                        .and_then(|doc| {
+                            doc.state
+                                .primary_caret_cell(self.editor_area, &doc.buffer, &[])
+                        })
                 {
                     completion.render(frame, body, caret, theme);
                 }
@@ -139,11 +208,13 @@ impl App {
             Overlay::Find(find) => render_find(frame, find_area, find, theme),
             Overlay::AllKeys(all_keys) => all_keys.render(frame, body, theme),
             Overlay::KeyCheck(key_check) => key_check.render(frame, body, theme),
+            Overlay::DbResult(grid) => render_db_result(frame, body, grid, theme),
+            Overlay::DbConfirm(confirm) => confirm.render(frame, body, theme),
             Overlay::Doc(text) => {
-                let caret = self
-                    .docs
-                    .get(self.active)
-                    .and_then(|doc| doc.state.primary_caret_cell(body, &doc.buffer, &[]));
+                let caret = self.docs.get(self.active).and_then(|doc| {
+                    doc.state
+                        .primary_caret_cell(self.editor_area, &doc.buffer, &[])
+                });
                 render_doc(frame, body, caret, text, theme);
             }
         }
@@ -151,8 +222,17 @@ impl App {
 
     /// The nano-style line of keys for whatever has focus right now.
     pub(super) fn hints(&self) -> Vec<(String, &'static str)> {
+        if self.screen == super::Screen::Terminal && matches!(self.overlay, Overlay::None) {
+            self.terminal_hints()
+        } else {
+            self.view_hints()
+        }
+    }
+
+    /// The hint bar for the code, Review and Database views and popups.
+    fn view_hints(&self) -> Vec<(String, &'static str)> {
         let key = |action: Action| self.display_key(action);
-        if self.in_review
+        if self.in_review()
             && matches!(self.overlay, Overlay::None)
             && let Some(review) = &self.review
         {
@@ -164,6 +244,28 @@ impl App {
             shown.push((key(Action::Review), "Code"));
             return shown;
         }
+        if self.in_db()
+            && matches!(self.overlay, Overlay::None)
+            && let Some(view) = &self.database
+        {
+            let mut shown: Vec<(String, &'static str)> = view
+                .hints()
+                .into_iter()
+                .map(|(keys, label)| (keys.to_string(), label))
+                .collect();
+            if view.focus == crate::database::Focus::Query && !view.has_popup() {
+                shown.splice(
+                    0..0,
+                    [
+                        (key(Action::RunSql), "Run"),
+                        (key(Action::Complete), "Complete"),
+                        (key(Action::QuickDoc), "Docs"),
+                    ],
+                );
+            }
+            shown.push((key(Action::Database), "Code"));
+            return shown;
+        }
         if self.completion.is_some() && matches!(self.overlay, Overlay::None) {
             return vec![
                 hint("Enter", "Insert"),
@@ -173,6 +275,16 @@ impl App {
             ];
         }
         match &self.overlay {
+            Overlay::DbResult(_) => vec![
+                hint("Arrows", "Move"),
+                hint("y", "Copy value"),
+                hint("Esc", "Close"),
+            ],
+            Overlay::DbConfirm(confirm) => confirm
+                .hints()
+                .into_iter()
+                .map(|(keys, label)| hint(keys, label))
+                .collect(),
             Overlay::Doc(_) => vec![hint("Esc", "Close"), hint("Any key", "Close and continue")],
             Overlay::KeyCheck(_) => vec![
                 hint("Esc", "Did not arrive"),
@@ -283,10 +395,22 @@ impl App {
         if any_problems {
             shown.push((key(Action::NextProblem), "Next problem"));
         }
+        if self.on_sql() {
+            // SQL has no definitions to jump to; it runs, completes and
+            // explains from the database instead.
+            shown.extend([
+                (key(Action::RunSql), "Run SQL"),
+                (key(Action::Complete), "Complete"),
+                (key(Action::QuickDoc), "Docs"),
+            ]);
+        } else {
+            shown.extend([
+                (key(Action::GotoDefinition), "Definition"),
+                (key(Action::FindUsages), "Usages"),
+            ]);
+        }
         shown.extend([
             (key(Action::Find), "Find"),
-            (key(Action::GotoDefinition), "Definition"),
-            (key(Action::FindUsages), "Usages"),
             (key(Action::RecentFiles), "Recent"),
             (key(Action::ToggleExplorer), "Tree"),
             (key(Action::Save), "Save"),
@@ -332,7 +456,6 @@ impl App {
         let style = crate::styles::bar(&self.theme);
         let err = self.theme.style(ThemeRole::DiagnosticError);
         let warn = self.theme.style(ThemeRole::DiagnosticWarning);
-        let clean = self.theme.token_style(karet_core::TokenId::STRING);
         let muted = self.theme.style(ThemeRole::Muted);
         let mut left: Vec<Span> = Vec::new();
         let current = self.cur();
@@ -346,43 +469,14 @@ impl App {
                 if let Some(column) = doc.table_column() {
                     left.push(Span::styled(format!("{column}   "), muted));
                 }
-                // Files something checks: a language server, or the CSV checker.
-                if doc.lsp_lang.is_some() || doc.table.is_some() {
-                    let count_of = |sev| {
-                        doc.diagnostics
-                            .iter()
-                            .filter(|diag| diag.severity == sev)
-                            .count()
-                    };
-                    let (errs, warns) = (count_of(Severity::Error), count_of(Severity::Warning));
-                    if errs + warns == 0 {
-                        // Before the server has said anything, or once it is
-                        // gone, "no problems" would be a guess.
-                        let lang = doc.lsp_lang.filter(|_| doc.table.is_none());
-                        match lang {
-                            Some(lang) if self.lsp.is_failed(crate::lsp::server_key(lang)) => {
-                                left.push(Span::styled("not checked   ", muted));
-                            }
-                            Some(lang) if !self.checked(&doc.path, lang) => {
-                                left.push(Span::styled("checking...   ", muted));
-                            }
-                            _ => left.push(Span::styled("no problems   ", clean)),
-                        }
-                    }
-                    if errs > 0 {
-                        left.push(Span::styled(
-                            format!("{errs} {}  ", plural(errs, "error")),
-                            err.add_modifier(Modifier::BOLD),
-                        ));
-                    }
-                    if warns > 0 {
-                        left.push(Span::styled(
-                            format!("{warns} {}  ", plural(warns, "warning")),
-                            warn,
-                        ));
-                    }
-                    left.push(Span::raw(" "));
+                let carets = doc.state.cursors().selections.len();
+                if carets > 1 {
+                    left.push(Span::styled(
+                        format!("{carets} carets   "),
+                        style.add_modifier(Modifier::BOLD),
+                    ));
                 }
+                self.push_problems(doc, &mut left);
             }
             None => left.push(Span::styled(
                 format!(" {}   ", self.root.display()),
@@ -430,6 +524,63 @@ impl App {
         left.push(Span::raw(" ".repeat(pad)));
         left.push(Span::styled(right, muted));
         frame.render_widget(Paragraph::new(Line::from(left)).style(style), area);
+    }
+
+    /// The current file's problem count, or why there is none: "no problems"
+    /// only once something has actually checked the file (the CSV checker
+    /// always has; a language server once it sent a report for it).
+    fn push_problems(&self, doc: &crate::doc::Doc, left: &mut Vec<Span<'static>>) {
+        // Files something checks: a language server, or the CSV checker.
+        if doc.lsp_lang.is_none() && doc.table.is_none() {
+            return;
+        }
+        let err = self.theme.style(ThemeRole::DiagnosticError);
+        let warn = self.theme.style(ThemeRole::DiagnosticWarning);
+        let clean = self.theme.token_style(karet_core::TokenId::STRING);
+        let muted = self.theme.style(ThemeRole::Muted);
+        let count_of = |sev| {
+            doc.diagnostics
+                .iter()
+                .filter(|diag| diag.severity == sev)
+                .count()
+        };
+        let (errs, warns) = (count_of(Severity::Error), count_of(Severity::Warning));
+        let reported = doc.table.is_some()
+            || self
+                .problem_parts
+                .get(&doc.path)
+                .is_some_and(|parts| !parts.is_empty());
+        let health = doc
+            .lsp_lang
+            .and_then(|lang| Some((crate::lsp::server_label(lang), self.lsp.health(lang)?)));
+        if errs + warns == 0 {
+            use crate::lsp::Health;
+            match health {
+                _ if reported => {
+                    left.push(Span::styled("no problems   ", clean));
+                }
+                Some((name, Health::Missing)) => {
+                    left.push(Span::styled(format!("no {name} server   "), err));
+                }
+                Some((name, Health::Failed)) => {
+                    left.push(Span::styled(format!("{name} server failed   "), err));
+                }
+                _ => left.push(Span::styled("checking...   ", muted)),
+            }
+        }
+        if errs > 0 {
+            left.push(Span::styled(
+                format!("{errs} {}  ", plural(errs, "error")),
+                err.add_modifier(Modifier::BOLD),
+            ));
+        }
+        if warns > 0 {
+            left.push(Span::styled(
+                format!("{warns} {}  ", plural(warns, "warning")),
+                warn,
+            ));
+        }
+        left.push(Span::raw(" "));
     }
 
     /// The bottom status line: what is happening. The message (or the problem
@@ -673,11 +824,6 @@ fn hint(keys: &str, label: &'static str) -> (String, &'static str) {
     (keys.to_string(), label)
 }
 
-/// A count as a terminal coordinate, saturating instead of wrapping.
-fn to_u16(count: usize) -> u16 {
-    u16::try_from(count).unwrap_or(u16::MAX)
-}
-
 /// Documentation (hover text, a completion item's docs) as lines at most
 /// `inner_w` wide: Markdown lightly, fenced code in the code colour, prose
 /// wrapped, rules dropped.
@@ -780,4 +926,31 @@ pub(crate) fn doc_lines(text: &str, theme: &Theme, inner_w: usize) -> Vec<Line<'
         lines.pop();
     }
     lines
+}
+
+/// Run SQL's result over the code: the lower part of the screen.
+fn render_db_result(
+    frame: &mut Frame,
+    body: Rect,
+    grid: &mut crate::database::grid::Grid,
+    theme: &Theme,
+) {
+    let height = (body.height * 2 / 5).max(6).min(body.height);
+    let area = Rect {
+        y: body.y + body.height.saturating_sub(height),
+        height,
+        ..body
+    };
+    frame.render_widget(Clear, area);
+    let first_line = grid.sql.lines().next().unwrap_or("").to_string();
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(format!(" {} ", grid.summary()))
+        .title(
+            Line::styled(format!(" {first_line} "), theme.style(ThemeRole::Muted)).right_aligned(),
+        )
+        .style(crate::styles::surface(theme));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    grid.render(frame, inner, theme, true);
 }

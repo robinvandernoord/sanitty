@@ -6,6 +6,7 @@ mod clipboard;
 mod colors;
 mod complete;
 mod csv;
+mod database;
 mod doc;
 mod explorer;
 mod find;
@@ -16,17 +17,19 @@ mod markdown;
 mod picker;
 mod review;
 mod search;
+mod settings;
+mod shell;
 mod sig;
+mod statefile;
 mod stylenav;
 mod styles;
 mod tshl;
+mod util;
 
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crossterm::event;
@@ -49,8 +52,9 @@ pub enum Event {
     Term(event::Event),
     Files(Vec<PathBuf>),
     Status(String),
-    LspReady(&'static str, Arc<LspClient>),
-    LspFailed(&'static str, String),
+    /// A language server started: its key, the program it is, the client.
+    LspReady(&'static str, String, Arc<LspClient>),
+    LspFailed(&'static str, crate::lsp::Failure),
     /// A running server's connection closed (it crashed or exited): its key,
     /// and which client it was (see `lsp::client_id`).
     LspExited(&'static str, usize),
@@ -84,14 +88,28 @@ pub enum Event {
     ),
     /// Semantic tokens for a file at an LSP document version (UTF-16 columns).
     Semantic(PathBuf, i32, Vec<karet_core::SemanticToken>),
+    /// The Terminal view's shell printed something or exited: redraw.
+    ShellOutput,
     /// Async launcher results: search generation, kind, items.
     Launcher(u64, picker::Kind, Vec<picker::Item>),
     /// The sources the Review view can show, for its picker.
-    ReviewSources(Vec<review::git::SourceInfo>),
+    ReviewSources(u64, Vec<review::git::SourceInfo>),
     /// Commits or pull requests for the Review view to pick from.
-    ReviewChoices(Result<review::git::Choices, String>),
+    ReviewChoices(u64, Result<review::git::Choices, String>),
     /// A diff for the Review view, or why it could not be loaded.
-    ReviewLoaded(Result<review::git::Loaded, String>),
+    ReviewLoaded(u64, Result<review::git::Loaded, String>),
+    /// Database connections found for the workspace, and problems finding them.
+    DbFound(Vec<database::conn::Connection>, Vec<String>),
+    /// A connection opened (with its schema) or failed, for the connect
+    /// with this generation.
+    DbConnected(
+        u64,
+        Result<(database::driver::Pool, database::driver::Schema), String>,
+    ),
+    /// The schema read again.
+    DbSchema(u64, Result<database::driver::Schema, String>),
+    /// SQL ran, for the run with this generation.
+    DbResult(u64, Result<database::driver::ResultSet, String>),
     Tick,
 }
 
@@ -175,21 +193,21 @@ fn index_files(root: PathBuf, tx: mpsc::UnboundedSender<Event>) {
     });
 }
 
-/// Reads terminal input on its own thread. `paused` stops it while a child
-/// shell owns the terminal, so no keystrokes are stolen from it.
-fn spawn_input(tx: mpsc::UnboundedSender<Event>, paused: Arc<AtomicBool>) {
+/// Reads terminal input on its own thread.
+fn spawn_input(tx: mpsc::UnboundedSender<Event>) {
     std::thread::spawn(move || {
         loop {
-            if paused.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
             match event::poll(Duration::from_millis(30)) {
                 Ok(true) => {
-                    if let Ok(term_event) = event::read()
-                        && tx.send(Event::Term(term_event)).is_err()
-                    {
-                        return;
+                    if let Ok(term_event) = event::read() {
+                        // Exactly what the terminal sent, for finding out why
+                        // a key does nothing (SANITTY_LOG only).
+                        if let event::Event::Key(key) = &term_event {
+                            debug_log(&format!("key: {key:?}"));
+                        }
+                        if tx.send(Event::Term(term_event)).is_err() {
+                            return;
+                        }
                     }
                 }
                 Ok(false) => {}
@@ -230,33 +248,60 @@ fn leave_terminal(enhanced: bool) {
     let _ = terminal::disable_raw_mode();
 }
 
-/// Hand the terminal to `$SHELL` in the workspace root until it exits.
-fn run_shell(root: &Path, enhanced: bool, paused: &AtomicBool) {
-    paused.store(true, Ordering::Release);
-    std::thread::sleep(Duration::from_millis(60));
-    leave_terminal(enhanced);
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    println!("sanitty: {shell} in {} (exit to return)", root.display());
-    let _ = std::process::Command::new(shell)
-        .current_dir(root)
-        .env("SANITTY", "1")
-        .status();
-    let _ = enter_terminal(enhanced);
-    paused.store(false, Ordering::Release);
+/// What to open, from the arguments: a path (the current directory when
+/// none), or `z <words>` for the directory zoxide knows by those words, as
+/// `z` itself would go to. `z` only means zoxide when nothing called `z`
+/// is here.
+fn target(args: &[String]) -> Result<PathBuf, String> {
+    match args {
+        [] => Ok(PathBuf::from(".")),
+        [first, words @ ..] if first == "z" && !Path::new("z").exists() => zoxide(words),
+        [first, ..] => Ok(PathBuf::from(first)),
+    }
+}
+
+/// The directory zoxide picks for `words` (`zoxide query`).
+fn zoxide(words: &[String]) -> Result<PathBuf, String> {
+    if words.is_empty() {
+        return Err("z needs words to look for, e.g. `sanitty z project`".into());
+    }
+    let output = std::process::Command::new("zoxide")
+        .arg("query")
+        .arg("--")
+        .args(words)
+        .output()
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => "zoxide is not installed (or not on PATH)".to_string(),
+            _ => format!("could not run zoxide: {err}"),
+        })?;
+    let found = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || found.is_empty() {
+        return Err(format!(
+            "zoxide knows no directory for \"{}\"",
+            words.join(" ")
+        ));
+    }
+    Ok(PathBuf::from(found))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // `--check-keys` starts in Check Keys, for terminals that swallow the launcher key.
     let check_keys = std::env::args().any(|arg| arg == "--check-keys");
-    let given = std::env::args().skip(1).find(|arg| !arg.starts_with("--"));
-    let arg = given
-        .as_ref()
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let root = workspace_root(&arg, given.is_some());
+    let positional: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with("--"))
+        .collect();
+    let arg = match target(&positional) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("sanitty: {message}");
+            std::process::exit(1);
+        }
+    };
+    let root = workspace_root(&arg, !positional.is_empty());
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let paused = Arc::new(AtomicBool::new(false));
 
     enter_terminal(false)?;
     let enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
@@ -285,7 +330,7 @@ async fn main() -> anyhow::Result<()> {
         app.show_tree();
     }
     index_files(root.clone(), tx.clone());
-    spawn_input(tx.clone(), paused.clone());
+    spawn_input(tx.clone());
     let tick_tx = tx.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(300));
@@ -308,13 +353,8 @@ async fn main() -> anyhow::Result<()> {
             while let Ok(queued) = rx.try_recv() {
                 app.handle(queued);
             }
-            match app.request.take() {
-                Some(app::Request::Shell) => {
-                    run_shell(&app.root, enhanced, &paused);
-                    term.clear()?;
-                }
-                Some(app::Request::Quit) => break,
-                None => {}
+            if app.request.take() == Some(app::Request::Quit) {
+                break;
             }
         }
         Ok(())
