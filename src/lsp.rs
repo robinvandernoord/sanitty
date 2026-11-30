@@ -960,6 +960,16 @@ async fn semantic(
     }
 }
 
+/// What to say when a request fails. A server that crashed mid-request is
+/// started again (see `App::on_lsp_exited`), so asking again soon works.
+fn failed(what: &str, err: &LspError) -> String {
+    if matches!(err, LspError::Closed) {
+        format!("{what}: the language server crashed; it is starting again, try once more")
+    } else {
+        format!("{what}: {err}")
+    }
+}
+
 pub fn navigate(client: Server, nav: Nav, path: PathBuf, pos: LineCol, tx: UnboundedSender<Event>) {
     let flushed = client.flushed();
     tokio::spawn(async move {
@@ -974,7 +984,7 @@ pub fn navigate(client: Server, nav: Nav, path: PathBuf, pos: LineCol, tx: Unbou
         };
         let _ = tx.send(match result {
             Ok(locs) => Event::Locations(nav, locs),
-            Err(err) => Event::Status(format!("{nav:?}: {err}")),
+            Err(err) => Event::Status(failed(&format!("{nav:?}"), &err)),
         });
     });
 }
@@ -1008,7 +1018,7 @@ pub fn format(
         }
         let _ = tx.send(match client.formatting(&path, indentation).await {
             Ok(edits) => Event::Formatted(path, instance, version, edits),
-            Err(err) => Event::Status(format!("Reformat: {err}")),
+            Err(err) => Event::Status(failed("Reformat", &err)),
         });
     });
 }
@@ -1085,7 +1095,7 @@ pub fn rename(
         }
         let _ = tx.send(match client.rename(&path, pos, &new_name).await {
             Ok(edit) => Event::Rename(id, edit),
-            Err(err) => Event::Status(format!("Rename: {err}")),
+            Err(err) => Event::Status(failed("Rename", &err)),
         });
     });
 }
