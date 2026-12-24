@@ -2,6 +2,26 @@
 
 <!-- next-version-placeholder -->
 
+## v0.2.0 (2026-12-24)
+
+### Features
+* **editor:** add themes and responsive syntax colouring
+* **search:** support pasting into search overlays
+* **editor:** expand input, highlighting, and language services
+* **lsp:** support configurable language servers
+* **terminal:** add an embedded terminal view
+
+### Fixes
+* **review:** accept pasted picker filters
+* **lsp:** explain recovery after server crashes
+* **database:** use singular completion item type
+* **lsp:** detect project Python environments
+* **lsp:** use project Python environments for servers
+
+### Documentation
+* **design:** document current product decisions
+* **site:** update product overview and database demo
+
 ## v0.1.0 (2026-11-26)
 
 The first release of sanitty, a non-modal IDE for the terminal, built to run over SSH and in terminals inside other apps.
