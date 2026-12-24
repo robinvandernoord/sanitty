@@ -348,7 +348,7 @@ impl fmt::Display for Chord {
 }
 
 /// Default bindings: exactly one key per action. New ones come from the free
-/// keys in PLAN.md (keys that arrived in both terminals), preferring Alt.
+/// keys in DESIGN.md (keys that arrived in both terminals), preferring Alt.
 pub const DEFAULTS: &[(&str, Action)] = &[
     // Navigate
     ("alt+k", Action::Launcher),

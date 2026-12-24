@@ -18,7 +18,7 @@ sanitty is a non-modal IDE written in Rust that runs entirely in the terminal. J
 
 ## Status
 
-Version 1. See [CHANGELOG.md](CHANGELOG.md) for the changes in each release, [Known limits](#known-limits) below, and [PLAN.md](PLAN.md) for the design.
+The first release is v0.1.0. See [CHANGELOG.md](CHANGELOG.md) for the changes in each release, [Known limits](#known-limits) below, and [DESIGN.md](DESIGN.md) for the reasoning behind it.
 
 ## Install
 
@@ -160,6 +160,7 @@ Other settings go in `settings.toml`. Every key is optional; a mistake is shown 
 ```toml
 [editor]
 tab_size = 4          # spaces Tab inserts
+theme = "dark"        # dark, light, or a VS Code theme (see below)
 
 [python]
 server = "ty"         # ty, basedpyright, pyright or pylsp; if it is missing, the next one installed
@@ -169,6 +170,8 @@ ruff = true           # ruff alongside, for lint warnings and formatting
 table_rows = 500      # rows when opening a table from the tree
 max_rows = 10000      # rows a result keeps
 ```
+
+For another theme, put a VS Code colour theme in `themes/` in the config directory and set `theme` to its name (`theme = "nord"` reads `themes/nord.json`), or set a path to one.
 
 The Database view finds PostgreSQL and MySQL/MariaDB services in `docker compose config` by their image or their `POSTGRES_*`, `MYSQL_*` and `MARIADB_*` variables. Override a service or add connections in `.sanitty/db.toml` in the project:
 
@@ -191,8 +194,7 @@ Set `SANITTY_LOG` to a file path to record debug output, including language-serv
 ## Known limits
 
 - In terminals without the kitty keyboard protocol (tmux, older terminals), Ctrl+Shift+Z arrives as Ctrl+Z (undo instead of redo) and Ctrl+Alt+J as Alt+Enter (Run SQL instead of Select All Occurrences). T3 and Ghostty send both correctly.
-- Rust files of several MB with doc comments take about half a second per keystroke to recolour.
-- Colours cannot be changed yet: there is one built-in dark theme.
+- A CSV file lists at most 1,000 rows that do not fit its header as problems; the top bar counts them all.
 
 ## Releasing
 
