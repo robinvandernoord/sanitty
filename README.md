@@ -9,7 +9,7 @@ sanitty is a non-modal IDE written in Rust that runs entirely in the terminal. J
 - Search Everywhere finds files, actions, workspace symbols and text. Jump directly to a file, symbol or line, reopen recent files, or browse the project tree.
 - Find and replace in the current file, or search across the project with Find in Files.
 - Language servers provide definition and implementation jumps, usages, rename, problems, quick documentation, formatting and completion. Completion applies auto-imports when the server supplies them.
-- Tree-sitter syntax highlighting (edits reparse only what changed, except in TypeScript), rainbow columns for CSV and TSV, and colour swatches next to colour values in style files.
+- Tree-sitter syntax highlighting for about 35 languages (edits reparse only what changed, except in TypeScript, C++, Kotlin, CMake, Svelte, Astro and Mojo, which get fuller colours than karet gives them; Mojo is coloured as Python plus its own keywords), rainbow columns for CSV and TSV, and colour swatches next to colour values in style files.
 - A Review view (`Alt+9`) for your uncommitted changes, this branch against main, one or more commits, or an open GitHub pull request (through `gh`): a side-by-side or inline diff in syntax colours, comments on lines and ranges, viewed marks, and the whole review copied to the clipboard as Markdown. Comments are kept between runs, outside the project.
 - A Database view (`Alt+8`) for PostgreSQL, MySQL/MariaDB and SQLite: connections found in `docker compose` (or set in `.sanitty/db.toml`), a schema tree, a query editor with completion (`Alt+J`) and documentation (`Alt+H`) from the schema, a result grid, and cell edits in any result that includes the table's primary key. Every statement that changes the database is shown and confirmed before it runs. `Alt+Enter` also runs the statement under the caret in any file, with the result in a popup.
 - A Terminal view (`Alt+T`): your shell running inside sanitty, in the project root. It keeps running while you are back in the code, so `Alt+T` returns to the same session.
@@ -60,7 +60,7 @@ sanitty /path/to/project
 sanitty z project        # the directory zoxide knows as "project", like `z project`
 ```
 
-Pass a directory to open it as the workspace, or a file to open that file. With no path, sanitty starts in the current directory. Inside a Git checkout, the workspace is the whole repository. Press `F1` to see every action and its key.
+Pass a directory (`.` included) to open exactly that directory as the workspace, or a file to open that file. With no path, or with a file, the workspace is the Git repository around it, else the current directory. The Review view always covers the whole repository. Press `F1` to see every action and its key.
 
 Language servers are optional and installed separately on the machine running sanitty. A server starts when you open the first file of its language; if it is missing, sanitty works without it for the rest of the session, so restart sanitty after installing one.
 
@@ -68,6 +68,7 @@ Language servers are optional and installed separately on the machine running sa
 | --- | --- |
 | Python | `ty`, plus `ruff` for lint warnings and formatting: installed in the project (`uv add --dev ty ruff`) or for your user (`uv tool install ty`). sanitty looks in the project's venv first (`VIRTUAL_ENV`, else `UV_PROJECT_ENVIRONMENT`, else the venv in the project root whatever its name, preferring `.venv` and `venv`), then on `PATH`, and runs the server in that venv either way, so it sees the project's dependencies. When `ty` is not installed, sanitty uses the first of `basedpyright-langserver`, `pyright-langserver` and `pylsp` it finds. `settings.toml` can prefer another server or turn ruff off. |
 | Rust | `rust-analyzer` (`rustup component add rust-analyzer`). |
+| Mojo | `mojo-lsp-server`, which comes with Mojo (`uv tool install mojo`): the project's `.pixi/envs/default/bin` or `.venv/bin` first, else `PATH`. |
 | TypeScript and JavaScript | TypeScript 7 or newer: `node_modules/.bin/tsc` in the workspace (`npm install -D typescript@7`), else `tsc` on `PATH`. Older TypeScript works through `typescript-language-server` on `PATH`. |
 
 Other languages need one section in `settings.toml` per server:
@@ -88,7 +89,7 @@ A section named `python`, `ruff`, `rust` or `ts` changes that built-in server: `
 
 ## Default keys
 
-In Recent Files, `Enter` opens the preselected previous file. Copy Line and Check Keys are available in Search Everywhere.
+With the mouse, drag over text in the editor to select and copy it (without line numbers), and use the wheel to scroll; hold `Shift` for your terminal's own selection. In Recent Files, `Enter` opens the preselected previous file. Copy Line and Check Keys are available in Search Everywhere.
 
 | Group | Action | Key |
 | --- | --- | --- |

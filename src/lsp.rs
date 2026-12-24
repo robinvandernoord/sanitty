@@ -167,6 +167,27 @@ impl Server {
     }
 }
 
+/// A server that stops is started again, unless it stopped this many times
+/// within [`STOP_WINDOW`]: then it is left stopped. One that crashes now and
+/// then keeps coming back; one that crashes on start does not loop.
+const MAX_STOPS: usize = 3;
+const STOP_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What a client is, to tell a restarted server from the one that stopped.
+pub fn client_id(client: &Arc<LspClient>) -> usize {
+    Arc::as_ptr(client) as usize
+}
+
+/// What happened to a server that stopped.
+pub enum Stopped {
+    /// It is being started again.
+    Restarting,
+    /// It stopped too often and is left stopped.
+    GaveUp,
+    /// Not the running client (an older one), so nothing changed.
+    Ignored,
+}
+
 /// The state of a language's main server, for the top bar.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Health {
@@ -210,6 +231,8 @@ pub struct Hub {
     names: HashMap<&'static str, String>,
     starting: HashSet<&'static str>,
     failed: HashMap<&'static str, Failure>,
+    /// When each server last stopped, for the ones that stopped recently.
+    stops: HashMap<&'static str, Vec<std::time::Instant>>,
 }
 
 /// The project's Python environment, the first of:
@@ -295,6 +318,15 @@ fn spec_for(key: &str, root: &Path) -> Option<LspSpec> {
     let langs: Vec<String> = def.languages().iter().map(ToString::to_string).collect();
     match &def.resolver {
         Resolver::TypeScript => typescript_spec(root, langs),
+        Resolver::Mojo => {
+            let program = [".pixi/envs/default/bin", ".venv/bin"]
+                .iter()
+                .map(|dir| root.join(dir).join("mojo-lsp-server"))
+                .find(|path| path.is_file())
+                .map(|path| path.display().to_string())
+                .or_else(|| find_program("mojo-lsp-server"))?;
+            Some(LspSpec::new(program, Vec::new(), langs))
+        }
         Resolver::Python => {
             // The preferred Python server (ty unless the settings say
             // otherwise), then the others in the usual order.
@@ -643,6 +675,12 @@ impl Hub {
                             }
                         }
                     });
+                    let watched = Arc::clone(&client);
+                    let exit_tx = tx.clone();
+                    tokio::spawn(async move {
+                        watched.closed().await;
+                        let _ = exit_tx.send(Event::LspExited(key, client_id(&watched)));
+                    });
                     let program = Path::new(&name)
                         .file_name()
                         .map_or_else(|| name.clone(), |file| file.to_string_lossy().into_owned());
@@ -672,6 +710,32 @@ impl Hub {
         let shown = message(key, &failure);
         self.failed.insert(key, failure);
         shown
+    }
+
+    /// A running server's connection closed: forget it, and say whether it
+    /// should be started again. One that stopped too often is marked failed,
+    /// which the top bar shows.
+    pub fn stopped(&mut self, key: &'static str, id: usize) -> Stopped {
+        if self
+            .clients
+            .get(key)
+            .is_none_or(|server| client_id(&server.client) != id)
+        {
+            return Stopped::Ignored;
+        }
+        self.clients.remove(key);
+        self.names.remove(key);
+        let now = std::time::Instant::now();
+        let stops = self.stops.entry(key).or_default();
+        stops.retain(|when| now.duration_since(*when) < STOP_WINDOW);
+        stops.push(now);
+        if stops.len() > MAX_STOPS {
+            let why = format!("The {key} language server keeps stopping; it is left off");
+            self.failed.insert(key, Failure::Broken(why));
+            Stopped::GaveUp
+        } else {
+            Stopped::Restarting
+        }
     }
 
     pub fn is_key(lang: &str, key: &str) -> bool {
@@ -896,6 +960,16 @@ async fn semantic(
     }
 }
 
+/// What to say when a request fails. A server that crashed mid-request is
+/// started again (see `App::on_lsp_exited`), so asking again soon works.
+fn failed(what: &str, err: &LspError) -> String {
+    if matches!(err, LspError::Closed) {
+        format!("{what}: the language server crashed; it is starting again, try once more")
+    } else {
+        format!("{what}: {err}")
+    }
+}
+
 pub fn navigate(client: Server, nav: Nav, path: PathBuf, pos: LineCol, tx: UnboundedSender<Event>) {
     let flushed = client.flushed();
     tokio::spawn(async move {
@@ -910,7 +984,7 @@ pub fn navigate(client: Server, nav: Nav, path: PathBuf, pos: LineCol, tx: Unbou
         };
         let _ = tx.send(match result {
             Ok(locs) => Event::Locations(nav, locs),
-            Err(err) => Event::Status(format!("{nav:?}: {err}")),
+            Err(err) => Event::Status(failed(&format!("{nav:?}"), &err)),
         });
     });
 }
@@ -944,7 +1018,7 @@ pub fn format(
         }
         let _ = tx.send(match client.formatting(&path, indentation).await {
             Ok(edits) => Event::Formatted(path, instance, version, edits),
-            Err(err) => Event::Status(format!("Reformat: {err}")),
+            Err(err) => Event::Status(failed("Reformat", &err)),
         });
     });
 }
@@ -1021,7 +1095,7 @@ pub fn rename(
         }
         let _ = tx.send(match client.rename(&path, pos, &new_name).await {
             Ok(edit) => Event::Rename(id, edit),
-            Err(err) => Event::Status(format!("Rename: {err}")),
+            Err(err) => Event::Status(failed("Rename", &err)),
         });
     });
 }

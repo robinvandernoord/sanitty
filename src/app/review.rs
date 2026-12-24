@@ -25,7 +25,7 @@ impl App {
         self.completion = None;
         self.screen = Screen::Review;
         let root = self.root.clone();
-        let review = self.review.get_or_insert_with(|| Review::new(root));
+        let review = self.review.get_or_insert_with(|| Review::new(&root));
         let message = review.take_message();
         let outcome = review.open();
         self.review_outcome(outcome);

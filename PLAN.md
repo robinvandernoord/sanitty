@@ -17,7 +17,10 @@ Tileception apt repository in every suite it serves.
 - Not modal. One key per action, built on Alt: T3's terminal claims many Ctrl keys and
   may claim more, so only the universal Ctrl keys (copy, cut, paste, undo and redo
   (Ctrl+Shift+Z, next to undo), save, select all, find) and PyCharm's F-keys remain. Every default arrives in both T3 and Ghostty.
-- Keyboard only. Mouse capture stays off so the terminal keeps normal text selection.
+- Keyboard first. The mouse works in the editor: a click places the caret, a drag selects
+  text (without the line numbers a terminal selection would include) and copies it on
+  release, and the wheel scrolls; elsewhere the wheel moves through lists like the arrow
+  keys. The terminal's own selection still works with Shift held.
 - Everything is rebindable in `~/.config/sanitty/keymap.toml`.
 
 ## Views
@@ -326,7 +329,7 @@ them. Inside the find bar, `Alt+C` / `Alt+W` / `Alt+X` toggle case, words and re
 
 ### Free keys
 
-128 keys arrive in both terminals and are bound to nothing; these are the pool for new
+119 keys arrive in both terminals and are bound to nothing; these are the pool for new
 bindings. Prefer Alt, then Ctrl+Alt.
 
 - Alt: 2, 3, 4, 5, 7, 0, `-`, `=`, Backspace; O, P, `[`, `]`, `\`; `;`, `'`,
@@ -356,14 +359,18 @@ One Rust binary.
 - `karet-text`, `karet-editor`, `karet-syntax`, `karet-theme`: buffers, the editor widget,
   tree-sitter highlighting. A file keeps its syntax tree, so an edit reparses and
   recolours only what it touched (a keystroke in a 435 KB Python file: about 2 ms
-  instead of 160 ms).
+  instead of 160 ms). TypeScript and C++ are coloured with their base language's query
+  (JavaScript, C) added, Svelte and Astro scripts with that TypeScript query, Kotlin
+  with fuller rules than karet's, CMake with its `#!` rule fixed, and Mojo with the
+  Python grammar plus Mojo's own keywords; these reparse the whole file (`tshl.rs`).
 - `karet-lsp`: language servers. One per language, started on first use. Python uses
   Astral's ty (`ty server`) for types and navigation, with ruff (`ruff server`) alongside
   for lint and format: each server's problems are kept apart and shown merged, and
   Reformat asks the first server that can format (ruff for Python).
   When ruff is not installed, Python runs on ty alone, silently. ty is still beta, so
   basedpyright stays a fallback, and `settings.toml` can prefer it (or pyright, pylsp) or
-  turn ruff off. Rust uses rust-analyzer. TypeScript/JavaScript use
+  turn ruff off. Rust uses rust-analyzer. Mojo uses `mojo-lsp-server` (the project's
+  pixi or `.venv` environment first, else PATH). TypeScript/JavaScript use
   TypeScript 7's own server (`tsc --lsp --stdio`, the project's `node_modules` first,
   else the `tsc` on PATH, e.g. from `bun i -g typescript`), with
   typescript-language-server as the fallback for older TypeScript (pointed at a global
@@ -371,7 +378,9 @@ One Rust binary.
   (`VIRTUAL_ENV`, else `UV_PROJECT_ENVIRONMENT`, else the one venv directly in the workspace root
   whatever its name, with `.venv` and `venv` preferred among several) wins over one on PATH, and either runs with
   that venv activated (`VIRTUAL_ENV` set, its `bin` first on PATH), so imports resolve to the project's
-  packages.
+  packages. A server that stops is started again (unless it stopped more than three
+  times within a minute: then it is left off and the top bar says it failed); its
+  problems are dropped meanwhile.
 - `karet-diff` (with its `view` feature) and `karet-vcs`: diffs and git facts.
 - `sqlx`: databases.
 - Own code: views, popups, keymap, config, review model, compose discovery.

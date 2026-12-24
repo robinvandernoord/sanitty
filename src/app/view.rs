@@ -565,7 +565,7 @@ impl App {
                 Some((name, Health::Failed)) => {
                     left.push(Span::styled(format!("{name} server failed   "), err));
                 }
-                _ => left.push(Span::styled("checking…   ", muted)),
+                _ => left.push(Span::styled("checking...   ", muted)),
             }
         }
         if errs > 0 {

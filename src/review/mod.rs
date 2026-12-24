@@ -12,6 +12,7 @@ mod render;
 mod rows;
 pub mod state;
 
+use std::path::Path;
 use std::path::PathBuf;
 
 use crossterm::event::KeyCode;
@@ -124,7 +125,10 @@ pub struct Review {
 }
 
 impl Review {
-    pub fn new(root: PathBuf) -> Self {
+    /// A review of the repository `root` is in. The workspace can be a
+    /// folder inside it, but diffs name files from the repository root.
+    pub fn new(root: &Path) -> Self {
+        let root = git::toplevel(root);
         let (saved, message) = state::load(&root);
         Self {
             root,

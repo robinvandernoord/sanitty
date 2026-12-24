@@ -25,7 +25,11 @@ karet-theme = { version = "0.8.0", features = ["view"] }
 karet-syntax = { version = "0.8.0", features = [
     "lang-python", "lang-rust", "lang-typescript", "lang-javascript", "lang-json",
     "lang-toml", "lang-yaml", "lang-markdown", "lang-sql", "lang-html", "lang-css",
-    "lang-bash", "lang-containerfile", "lang-scss", "lang-sass", "lang-less",
+    "lang-bash", "lang-containerfile", "lang-scss", "lang-sass", "lang-less", "lang-c",
+    "lang-cpp", "lang-go", "lang-kotlin", "lang-swift", "lang-zig", "lang-ruby", "lang-php",
+    "lang-lua", "lang-svelte", "lang-astro", "lang-xml", "lang-powershell", "lang-batch",
+    "lang-make", "lang-cmake", "lang-json5", "lang-ini", "lang-protobuf", "lang-latex",
+    "lang-rst",
 ] }
 # karet-lsp 0.8.0 with two fixes, published as its own crate so sanitty can be
 # installed from crates.io (see crates/sanitty-karet-lsp/SANITTY-PATCH.md).
@@ -38,11 +42,16 @@ ignore = "0.4"
 nucleo-matcher = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# The same versions karet-treesitter builds, used directly for TypeScript
-# highlighting with the JavaScript and TypeScript queries combined.
+# The same versions karet-treesitter builds, used directly (see tshl.rs) for
+# TypeScript, C++, Mojo, Kotlin and CMake, where karet colours too little.
 tree-sitter = "0.26.13"
 tree-sitter-javascript = "0.25.0"
 tree-sitter-typescript = "0.23.2"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-python = "0.25.0"
+tree-sitter-kotlin-ng = "1.1.0"
+tree-sitter-cmake = "0.7.6"
 streaming-iterator = "0.1.9"
 toml = "0.9"
 anyhow = "1"

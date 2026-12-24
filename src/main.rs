@@ -34,7 +34,9 @@ use std::time::Duration;
 
 use crossterm::event;
 use crossterm::event::DisableBracketedPaste;
+use crossterm::event::DisableMouseCapture;
 use crossterm::event::EnableBracketedPaste;
+use crossterm::event::EnableMouseCapture;
 use crossterm::event::KeyboardEnhancementFlags;
 use crossterm::event::PopKeyboardEnhancementFlags;
 use crossterm::event::PushKeyboardEnhancementFlags;
@@ -53,6 +55,9 @@ pub enum Event {
     /// A language server started: its key, the program it is, the client.
     LspReady(&'static str, String, Arc<LspClient>),
     LspFailed(&'static str, crate::lsp::Failure),
+    /// A running server's connection closed (it crashed or exited): its key,
+    /// and which client it was (see `lsp::client_id`).
+    LspExited(&'static str, usize),
     /// Problems for a file from one server (its key), replacing that server's last report.
     /// The document version it describes, when known, so an older report
     /// cannot replace a newer one.
@@ -127,9 +132,13 @@ pub fn config_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("sanitty"))
 }
 
-/// The workspace root for a path: the enclosing git repository, else the
-/// directory itself.
-fn workspace_root(path: &Path) -> PathBuf {
+/// The workspace root: a directory given on the command line as it is;
+/// otherwise (a file, or nothing) the enclosing git repository, else the
+/// file's directory or the current one.
+fn workspace_root(path: &Path, given: bool) -> PathBuf {
+    if given && path.is_dir() {
+        return std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    }
     let dir = if path.is_dir() {
         path
     } else {
@@ -213,7 +222,8 @@ fn enter_terminal(enhanced: bool) -> std::io::Result<()> {
     execute!(
         std::io::stdout(),
         terminal::EnterAlternateScreen,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        EnableMouseCapture
     )?;
     if enhanced {
         execute!(
@@ -231,6 +241,7 @@ fn leave_terminal(enhanced: bool) {
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
+        DisableMouseCapture,
         terminal::LeaveAlternateScreen,
         crossterm::cursor::Show
     );
@@ -288,7 +299,7 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
-    let root = workspace_root(&arg);
+    let root = workspace_root(&arg, !positional.is_empty());
 
     let (tx, mut rx) = mpsc::unbounded_channel();
 

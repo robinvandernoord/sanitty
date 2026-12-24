@@ -1,5 +1,5 @@
 //! Which language servers exist: the built-in ones (Python, ruff, Rust,
-//! TypeScript) and any added or changed in `settings.toml`, one `[lsp.<name>]`
+//! TypeScript, Mojo) and any added or changed in `settings.toml`, one `[lsp.<name>]`
 //! section each:
 //!
 //! ```toml
@@ -16,7 +16,7 @@
 //! # init_options = { ... }           # the server's initializationOptions
 //! ```
 //!
-//! A section named after a built-in (`python`, `ruff`, `rust`, `ts`) changes
+//! A section named after a built-in (`python`, `ruff`, `rust`, `ts`, `mojo`) changes
 //! it: `enabled = false` turns it off, `extensions`, `label`, `linter` and
 //! `install` replace its own. Giving `python`, `ruff` or `ts` a `command`
 //! replaces their lookup (the project's venv, the fallback servers, `tsc
@@ -46,6 +46,9 @@ pub enum Resolver {
     Ruff,
     /// `tsc --lsp` (TypeScript 7), else typescript-language-server.
     TypeScript,
+    /// mojo-lsp-server: the project's pixi or `.venv` environment first
+    /// (Mojo is usually installed per project), else PATH.
+    Mojo,
     /// One program, on PATH or by path.
     Command {
         command: String,
@@ -225,6 +228,16 @@ fn builtins(settings: &Settings) -> Vec<ServerDef<'static>> {
         resolver: Resolver::TypeScript,
         missing: "No TypeScript language server found. Install TypeScript 7 \
              (`npm install -D typescript@7`) or typescript-language-server"
+            .into(),
+    });
+    servers.push(ServerDef {
+        key: "mojo",
+        label: "Mojo",
+        linter: false,
+        extensions: vec![("mojo", "mojo"), ("\u{1f525}", "mojo")],
+        resolver: Resolver::Mojo,
+        missing: "No Mojo language server found. It comes with Mojo: `uv tool install mojo`, \
+             or `pixi add mojo` in the project"
             .into(),
     });
     servers
