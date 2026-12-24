@@ -4,6 +4,7 @@
 //! ```toml
 //! [editor]
 //! tab_size = 4          # spaces Tab inserts
+//! theme = "dark"        # dark, light, or a VS Code theme (see `theme`)
 //!
 //! [python]
 //! server = "ty"         # ty | basedpyright | pyright | pylsp
@@ -57,6 +58,7 @@ pub struct LspEntry {
 #[serde(default, deny_unknown_fields)]
 pub struct Editor {
     pub tab_size: usize,
+    pub theme: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -115,7 +117,10 @@ pub struct Database {
 
 impl Default for Editor {
     fn default() -> Self {
-        Self { tab_size: 4 }
+        Self {
+            tab_size: 4,
+            theme: "dark".into(),
+        }
     }
 }
 

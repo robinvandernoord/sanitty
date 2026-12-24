@@ -189,7 +189,7 @@ fn query(grammar: Grammar) -> Option<&'static Query> {
 
 /// A capture name to a theme token: the name itself, else its prefixes
 /// (`function.method.call` -> `function.method` -> `function`).
-fn token_for(name: &str) -> Option<TokenId> {
+pub fn token_for(name: &str) -> Option<TokenId> {
     let mut rest = name;
     loop {
         if let Some(token) = StandardToken::from_capture_name(rest) {

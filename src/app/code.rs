@@ -103,7 +103,7 @@ impl App {
     /// files and Problems (Alt+6) lists them. The list holds UTF-16
     /// columns, as servers report them.
     pub(super) fn sync_table_problems(&mut self) {
-        for doc in self.docs.iter().filter(|doc| doc.table.is_some()) {
+        for doc in self.docs.iter().filter(|doc| doc.painted.table.is_some()) {
             let to_utf16 = |pos: LineCol| LineCol::new(pos.line, doc.buffer.line_col_to_utf16(pos));
             let found: Vec<karet_core::Diagnostic> = doc
                 .diagnostics

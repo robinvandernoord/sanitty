@@ -15,7 +15,9 @@ mod keymap;
 mod lsp;
 mod markdown;
 mod picker;
+mod recolour;
 mod review;
+mod rusthl;
 mod search;
 mod settings;
 mod shell;
@@ -23,6 +25,7 @@ mod sig;
 mod statefile;
 mod stylenav;
 mod styles;
+mod theme;
 mod tshl;
 mod util;
 
@@ -90,6 +93,8 @@ pub enum Event {
     Semantic(PathBuf, i32, Vec<karet_core::SemanticToken>),
     /// The Terminal view's shell printed something or exited: redraw.
     ShellOutput,
+    /// Colours of a large open file (its `Doc::instance`), for a numbered job.
+    Recoloured(u64, u64, recolour::Painted),
     /// Async launcher results: search generation, kind, items.
     Launcher(u64, picker::Kind, Vec<picker::Item>),
     /// The sources the Review view can show, for its picker.

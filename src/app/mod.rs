@@ -89,6 +89,8 @@ pub struct App {
     overlay: Overlay,
     status: String,
     keymap: Keymap,
+    /// Makes what the theme leaves at the dark palette fit a light one.
+    palette: crate::theme::Palette,
     theme: Theme,
     files: Vec<PathBuf>,
     recent: Vec<PathBuf>,
@@ -171,7 +173,8 @@ impl App {
     pub fn new(root: PathBuf, tx: UnboundedSender<Event>) -> Self {
         let (keymap, mut problems) = Keymap::load();
         problems.extend(crate::settings::load());
-        let theme = Theme::dark();
+        let (theme, problem) = crate::theme::load(&crate::settings::get().editor.theme);
+        problems.extend(problem);
         Self {
             root,
             docs: Vec::new(),
@@ -179,6 +182,7 @@ impl App {
             overlay: Overlay::None,
             status: problems.join("; "),
             keymap,
+            palette: crate::theme::Palette::new(&theme),
             theme,
             files: Vec::new(),
             recent: Vec::new(),
@@ -276,6 +280,11 @@ impl App {
             // Other terminal events, and the shell printing something (or
             // exiting): nothing to do, the next draw shows it.
             Event::Term(_) | Event::ShellOutput => {}
+            Event::Recoloured(instance, number, painted) => {
+                if let Some(doc) = self.docs.iter_mut().find(|doc| doc.instance == instance) {
+                    doc.recoloured(number, painted);
+                }
+            }
             Event::Files(files) => {
                 self.files = files;
                 let items = self.file_items();

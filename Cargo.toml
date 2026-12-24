@@ -21,7 +21,7 @@ path = "src/main.rs"
 karet-core = "0.8.0"
 karet-text = "0.8.0"
 karet-editor = "0.8.0"
-karet-theme = { version = "0.8.0", features = ["view"] }
+karet-theme = { version = "0.8.0", features = ["view", "vscode"] }
 karet-syntax = { version = "0.8.0", features = [
     "lang-python", "lang-rust", "lang-typescript", "lang-javascript", "lang-json",
     "lang-toml", "lang-yaml", "lang-markdown", "lang-sql", "lang-html", "lang-css",
@@ -43,7 +43,8 @@ nucleo-matcher = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The same versions karet-treesitter builds, used directly (see tshl.rs) for
-# TypeScript, C++, Mojo, Kotlin and CMake, where karet colours too little.
+# TypeScript, C++, Mojo, Kotlin and CMake, where karet colours too little, and
+# for Rust, which karet colours too slowly in large files (see rusthl.rs).
 tree-sitter = "0.26.13"
 tree-sitter-javascript = "0.25.0"
 tree-sitter-typescript = "0.23.2"
@@ -52,6 +53,7 @@ tree-sitter-cpp = "0.23.4"
 tree-sitter-python = "0.25.0"
 tree-sitter-kotlin-ng = "1.1.0"
 tree-sitter-cmake = "0.7.6"
+tree-sitter-rust = "0.24.2"
 streaming-iterator = "0.1.9"
 toml = "0.9"
 anyhow = "1"

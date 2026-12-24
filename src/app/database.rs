@@ -241,7 +241,7 @@ impl App {
     fn open_scratch(&mut self, path: PathBuf) {
         self.save_scratch();
         if !self.docs.iter().any(|doc| doc.path == path) {
-            match Doc::open(&path) {
+            match Doc::open_in_background(&path, self.tx.clone()) {
                 Ok(doc) => self.docs.push(doc),
                 Err(err) => {
                     self.status = format!("Opening the query failed: {err}");

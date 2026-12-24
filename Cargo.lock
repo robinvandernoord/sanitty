@@ -1180,6 +1180,8 @@ checksum = "9ef539b41fc5ca328d6522ed10ade9dece96b121c2851ee7bb72c9a37b6ce567"
 dependencies = [
  "karet-core",
  "ratatui",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -2150,6 +2152,7 @@ dependencies = [
  "tree-sitter-javascript",
  "tree-sitter-kotlin-ng",
  "tree-sitter-python",
+ "tree-sitter-rust",
  "tree-sitter-typescript",
  "tui-term",
  "vt100",

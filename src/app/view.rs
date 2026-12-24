@@ -78,6 +78,7 @@ impl App {
         self.render_status(frame, status);
         self.render_hints(frame, hints);
         self.render_overlay(frame, body, find_area);
+        self.palette.adapt(frame.buffer_mut());
     }
 
     /// The Terminal view: a title, and the shell in the rest. The status
@@ -158,17 +159,30 @@ impl App {
             doc.state
                 .scroll_to_line(line.saturating_sub(u32::from(body.height / 3)));
         }
-        let mut editor = Editor::new(&doc.buffer)
-            .theme(&self.theme)
-            .focused(focused)
-            .cell_caret(true)
-            .diagnostics(&doc.diagnostics)
-            .decorations(&decorations)
-            .virtual_text(&inline);
-        if let Some(highlights) = &doc.highlights {
-            editor = editor.highlights(highlights);
+        // A CSV file is coloured for the lines on screen only. Drawing can
+        // scroll to the caret, to lines without colours yet: then it is
+        // drawn again.
+        let height = usize::from(body.height);
+        for _ in 0..2 {
+            let top = doc.state.viewport().start.line as usize;
+            let coloured = top.saturating_sub(height)..top + 2 * height;
+            let table_colours = doc.table_colours(coloured.clone());
+            let mut editor = Editor::new(&doc.buffer)
+                .theme(&self.theme)
+                .focused(focused)
+                .cell_caret(true)
+                .diagnostics(&doc.diagnostics)
+                .decorations(&decorations)
+                .virtual_text(&inline);
+            if let Some(highlights) = table_colours.as_ref().or(doc.painted.highlights.as_ref()) {
+                editor = editor.highlights(highlights);
+            }
+            frame.render_stateful_widget(editor, body, &mut doc.state);
+            let top = doc.state.viewport().start.line as usize;
+            if table_colours.is_none() || (coloured.start <= top && top + height <= coloured.end) {
+                break;
+            }
         }
-        frame.render_stateful_widget(editor, body, &mut doc.state);
         for (idx, (_, [red, green, blue, _])) in doc.swatches.iter().enumerate() {
             if let Some(rect) = doc.state.virtual_text_rect(swatch_from + idx)
                 && let Some(cell) = frame.buffer_mut().cell_mut((rect.x, rect.y))
@@ -531,7 +545,7 @@ impl App {
     /// always has; a language server once it sent a report for it).
     fn push_problems(&self, doc: &crate::doc::Doc, left: &mut Vec<Span<'static>>) {
         // Files something checks: a language server, or the CSV checker.
-        if doc.lsp_lang.is_none() && doc.table.is_none() {
+        if doc.lsp_lang.is_none() && doc.painted.table.is_none() {
             return;
         }
         let err = self.theme.style(ThemeRole::DiagnosticError);
@@ -544,8 +558,11 @@ impl App {
                 .filter(|diag| diag.severity == sev)
                 .count()
         };
-        let (errs, warns) = (count_of(Severity::Error), count_of(Severity::Warning));
-        let reported = doc.table.is_some()
+        // Of a CSV file's bad rows only the first are kept as problems.
+        let table = doc.painted.table.as_ref();
+        let warns = table.map_or_else(|| count_of(Severity::Warning), |table| table.bad_rows);
+        let errs = count_of(Severity::Error);
+        let reported = table.is_some_and(crate::csv::Table::ready)
             || self
                 .problem_parts
                 .get(&doc.path)

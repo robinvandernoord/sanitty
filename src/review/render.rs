@@ -482,13 +482,17 @@ pub(super) fn diff_spans(
     spans
 }
 
-/// `colour` made brighter by `steps` (each roughly doubles its distance from
-/// black), for the stronger diff tints.
+/// `colour` made stronger by `steps` (each roughly doubles its distance from
+/// black, or from white for a light theme's tints), for the diff.
 pub(super) fn brighter(colour: ratatui::style::Color, steps: u8) -> ratatui::style::Color {
     match colour {
         ratatui::style::Color::Rgb(red, green, blue) => {
+            let light = [red, green, blue].iter().all(|part| *part >= 128);
             let lift = |part: u8| {
-                (0..steps).fold(part, |value, _| value.saturating_mul(2).saturating_add(8))
+                let from = if light { u8::MAX - part } else { part };
+                let more = |value: u8, _| value.saturating_mul(2).saturating_add(8);
+                let lifted = (0..steps).fold(from, more);
+                if light { u8::MAX - lifted } else { lifted }
             };
             ratatui::style::Color::Rgb(lift(red), lift(green), lift(blue))
         }

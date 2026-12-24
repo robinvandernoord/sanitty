@@ -148,7 +148,7 @@ impl App {
         if let Some(idx) = self.docs.iter().position(|doc| doc.path == path) {
             self.active = idx;
         } else {
-            match Doc::open(&path) {
+            match Doc::open_in_background(&path, self.tx.clone()) {
                 Ok(doc) => {
                     let mut doc = doc;
                     // Versions keep counting up across a close and reopen, so

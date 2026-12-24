@@ -23,11 +23,14 @@ use karet_editor::editing;
 use karet_editor::editing::Edit;
 use karet_editor::editing::MultiEdit;
 use karet_syntax::LanguageId;
-use karet_syntax::LayeredHighlighter;
-use karet_syntax::LayeredParser;
-use karet_syntax::LayeredTree;
 use karet_text::EditContext;
 use karet_text::TextBuffer;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::recolour::Colourer;
+use crate::recolour::LARGE;
+use crate::recolour::Painted;
+use crate::recolour::Worker;
 
 pub struct Doc {
     pub path: PathBuf,
@@ -39,7 +42,8 @@ pub struct Doc {
     pub instance: u64,
     pub buffer: TextBuffer,
     pub state: EditorState,
-    pub highlights: Option<Highlights>,
+    /// The syntax colours, or a CSV file's columns and problems.
+    pub painted: Painted,
     pub diagnostics: Vec<Diagnostic>,
     /// The LSP language id (`"python"`, `"rust"`, ...), if a server could serve it.
     pub lsp_lang: Option<&'static str>,
@@ -55,21 +59,36 @@ pub struct Doc {
     pub swatches: Vec<(LineCol, [u8; 4])>,
     /// Colours of our own on top of tree-sitter (SCSS/Less variables).
     pub extra_colours: Vec<karet_core::Decoration>,
-    /// Set for CSV/TSV files, which get rainbow columns instead of tree-sitter.
-    pub table: Option<crate::csv::Table>,
     lang: Option<LanguageId>,
-    /// The syntax tree of the current text, kept so an edit reparses only what
-    /// it touched: a full parse of a large file takes about a second.
-    tree: Option<LayeredTree>,
-    parser: LayeredParser,
-    highlighter: LayeredHighlighter,
+    colourer: Colourer,
+    /// Colours a large file on a thread of its own instead of `colourer`.
+    worker: Option<Worker>,
+    /// Where that thread reports to; without it all colouring happens here.
+    background: Option<UnboundedSender<crate::Event>>,
 }
 
 /// Counts every file opened, for [`Doc::instance`].
 static INSTANCES: AtomicU64 = AtomicU64::new(0);
 
 impl Doc {
+    /// Open a file, with its colours worked out before this returns.
+    #[cfg(test)]
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with(path, None)
+    }
+
+    /// Open a file; a large one gets its colours later, as [`crate::Event::Recoloured`].
+    pub fn open_in_background(
+        path: &Path,
+        tx: UnboundedSender<crate::Event>,
+    ) -> anyhow::Result<Self> {
+        Self::open_with(path, Some(tx))
+    }
+
+    fn open_with(
+        path: &Path,
+        background: Option<UnboundedSender<crate::Event>>,
+    ) -> anyhow::Result<Self> {
         let buffer = TextBuffer::load(path)?;
         let lang = syntax_language(path);
         let mut doc = Self {
@@ -79,7 +98,10 @@ impl Doc {
             loaded_version: buffer.version(),
             buffer,
             state: EditorState::new(),
-            highlights: None,
+            painted: Painted {
+                highlights: None,
+                table: crate::csv::is_table(path).then(Default::default),
+            },
             diagnostics: Vec::new(),
             lsp_lang: lsp_language(path),
             lsp_version: 1,
@@ -87,11 +109,10 @@ impl Doc {
             semantic: Vec::new(),
             swatches: Vec::new(),
             extra_colours: Vec::new(),
-            table: crate::csv::is_table(path).then(Default::default),
             lang,
-            tree: None,
-            parser: LayeredParser::new(),
-            highlighter: LayeredHighlighter::new(),
+            colourer: Colourer::new(path.to_path_buf(), lang),
+            worker: None,
+            background,
         };
         doc.rehighlight(&[]);
         Ok(doc)
@@ -111,73 +132,92 @@ impl Doc {
 
     fn rehighlight_inner(&mut self, edits: &[AppliedEdit]) {
         self.restyle();
-        if let Some(table) = &self.table {
-            let text = self.buffer.text();
-            // Detect once; a separator that flips mid-edit would repaint everything.
-            let sep = if table.separator == 0 {
-                crate::csv::detect_separator(&self.path, &text)
-            } else {
-                table.separator
-            };
-            let (highlights, table) = crate::csv::highlight(&text, sep);
-            self.highlights = Some(highlights);
-            self.diagnostics = table
-                .problems
-                .iter()
-                .map(|problem| Diagnostic {
-                    range: Range {
-                        start: self
-                            .buffer
-                            .byte_to_line_col(karet_core::BytePos(problem.start)),
-                        end: self
-                            .buffer
-                            .byte_to_line_col(karet_core::BytePos(problem.end)),
-                    },
-                    severity: if problem.error {
-                        karet_core::Severity::Error
-                    } else {
-                        karet_core::Severity::Warning
-                    },
-                    message: problem.message.clone(),
-                    source: Some("csv".into()),
-                    code: None,
-                    code_href: None,
-                    tags: Vec::new(),
-                    related: Vec::new(),
-                })
-                .collect();
-            self.table = Some(table);
-            return;
-        }
-        if crate::tshl::handles(&self.path)
-            && let Some(highlights) = crate::tshl::highlight(&self.buffer.text(), &self.path)
+        let text = self.buffer.text();
+        if self.worker.is_none()
+            && text.len() >= LARGE
+            && let Some(tx) = &self.background
         {
-            self.highlights = Some(highlights);
-            return;
+            let colourer = Colourer::new(self.path.clone(), self.lang);
+            if let Ok(worker) = Worker::start(colourer, self.instance, text.clone(), tx.clone()) {
+                self.worker = Some(worker);
+                self.shift_colours(edits);
+                return;
+            }
         }
-        let Some(lang) = self.lang else {
+        if let Some(worker) = &mut self.worker {
+            if worker.send(text.clone(), edits.to_vec()) {
+                self.shift_colours(edits);
+                return;
+            }
+            // Its thread is gone: colour here, from a fresh start.
+            self.worker = None;
+            self.background = None;
+            self.colourer = Colourer::new(self.path.clone(), self.lang);
+        }
+        self.painted = self
+            .colourer
+            .paint(&text, self.painted.highlights.as_ref(), edits);
+        self.show_table_problems();
+    }
+
+    fn shift_colours(&mut self, edits: &[AppliedEdit]) {
+        self.painted.shift(edits);
+        self.show_table_problems();
+    }
+
+    /// The background thread's answer to its job `number`.
+    pub fn recoloured(&mut self, number: u64, painted: Painted) {
+        if let Some(worker) = &mut self.worker {
+            self.painted = worker.receive(number, painted);
+            self.show_table_problems();
+        }
+    }
+
+    /// A CSV file's problems as diagnostics.
+    fn show_table_problems(&mut self) {
+        let Some(table) = &self.painted.table else {
             return;
         };
-        let text = self.buffer.text();
-        if let (Some(tree), Some(previous), false) = (
-            self.tree.as_mut(),
-            self.highlights.as_ref(),
-            edits.is_empty(),
-        ) && let Ok(changed) = self.parser.reparse_changed(tree, edits, &text)
-        {
-            self.highlights = Some(
-                self.highlighter
-                    .rehighlight(tree, &text, previous, edits, &changed),
-            );
-            return;
-        }
-        if let Ok(tree) = self.parser.parse(lang, &text) {
-            self.highlights = Some(self.highlighter.highlight(&tree, &text));
-            self.tree = Some(tree);
-        } else {
-            self.highlights = None;
-            self.tree = None;
-        }
+        let position = |byte: usize| self.buffer.byte_to_line_col(karet_core::BytePos(byte));
+        self.diagnostics = table
+            .problems
+            .iter()
+            .map(|problem| Diagnostic {
+                range: Range {
+                    start: position(problem.start),
+                    end: position(problem.end),
+                },
+                severity: if problem.error {
+                    karet_core::Severity::Error
+                } else {
+                    karet_core::Severity::Warning
+                },
+                message: problem.message.clone(),
+                source: Some("csv".into()),
+                code: None,
+                code_href: None,
+                tags: Vec::new(),
+                related: Vec::new(),
+            })
+            .collect();
+    }
+
+    /// The colours of a CSV file's `lines`.
+    pub fn table_colours(&self, lines: std::ops::Range<usize>) -> Option<Highlights> {
+        let table = self.painted.table.as_ref()?;
+        let last = lines.end.min(self.buffer.line_count()).checked_sub(1)?;
+        let first = lines.start.min(last);
+        let start = self.buffer.line_to_byte_range(first)?.start;
+        let end = self.buffer.line_to_byte_range(last)?.end;
+        let text = self.buffer.slice(karet_core::Span::new(start, end))?;
+        let spans = table.colours(first, start.0, &text);
+        Some(Highlights::from_sorted_spans(spans))
+    }
+
+    /// Whether the colours are those of the current text.
+    #[cfg(test)]
+    pub fn colours_settled(&self) -> bool {
+        self.worker.as_ref().is_none_or(Worker::settled)
     }
 
     /// Swatches and style variables, recomputed with the highlights.
@@ -814,7 +854,7 @@ impl Doc {
     /// Caret converted to the UTF-16 columns LSP speaks.
     /// The table column under the caret, as a status-line label.
     pub fn table_column(&self) -> Option<String> {
-        let table = self.table.as_ref()?;
+        let table = self.painted.table.as_ref().filter(|table| table.ready())?;
         let caret = self.caret();
         let line = self.buffer.line(caret.line as usize)?;
         let byte = line
@@ -854,12 +894,7 @@ impl Doc {
 /// Syntax colours for a whole text that is not open as a document (the two
 /// sides of a reviewed file): the same highlighting a document gets.
 pub fn highlight_text(path: &Path, text: &str) -> Option<Highlights> {
-    if crate::tshl::handles(path) {
-        return crate::tshl::highlight(text, path);
-    }
-    let lang = syntax_language(path)?;
-    let tree = LayeredParser::new().parse(lang, text).ok()?;
-    Some(LayeredHighlighter::new().highlight(&tree, text))
+    Colourer::new(path.to_path_buf(), syntax_language(path)).colour(text, None, &[])
 }
 
 /// The tree-sitter grammar for a path. SCSS and Less use the CSS grammar:
@@ -1086,6 +1121,7 @@ mod tests {
         let fresh = Doc::open(&fresh_path)?;
         let spans = |opened: &Doc| {
             opened
+                .painted
                 .highlights
                 .as_ref()
                 .map(|highlights| highlights.all().to_vec())
