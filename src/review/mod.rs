@@ -459,10 +459,12 @@ impl Review {
         Outcome::Pending
     }
 
-    /// Typed text (a paste) goes into the comment box when it is open.
+    /// Pasted text goes into the comment box or the picker's filter.
     pub fn paste(&mut self, text: &str) {
         if let Some(editing) = &mut self.editing {
             editing.text.push_str(&text.replace(['\r', '\n'], " "));
+        } else if let Some(picker) = &mut self.picker {
+            picker.paste(text);
         }
     }
 

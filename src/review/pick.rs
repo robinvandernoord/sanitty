@@ -142,6 +142,20 @@ impl Picker {
         Picked::Pending
     }
 
+    /// Add pasted text (its first line) to the filter.
+    pub fn paste(&mut self, text: &str) {
+        if let Self::Commits {
+            selected, query, ..
+        }
+        | Self::Prs {
+            selected, query, ..
+        } = self
+        {
+            query.push_str(text.lines().next().unwrap_or(""));
+            *selected = 0;
+        }
+    }
+
     fn toggle_mark(&mut self) {
         let shown = self.shown();
         let Self::Commits {
