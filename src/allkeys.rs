@@ -57,6 +57,12 @@ impl AllKeys {
             .collect()
     }
 
+    /// Add pasted text (its first line) to the filter.
+    pub fn paste(&mut self, text: &str) {
+        self.query.push_str(text.lines().next().unwrap_or(""));
+        self.selected = 0;
+    }
+
     pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let count = self.visible().len();

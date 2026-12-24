@@ -385,6 +385,13 @@ impl Picker {
         self.refilter();
     }
 
+    /// Add pasted text (its first line) to the query.
+    pub fn paste(&mut self, text: &str) {
+        self.query.push_str(text.lines().next().unwrap_or(""));
+        self.changed = true;
+        self.refilter();
+    }
+
     pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -845,6 +852,19 @@ mod tests {
         assert_eq!(text, "go to fil");
         erase(&mut text, &alt);
         assert_eq!(text, "go to ");
+    }
+
+    #[test]
+    fn a_paste_searches_for_its_first_line() -> TestResult {
+        let mut picker = Picker::launcher(items()?, Kind::All, "re");
+        picker.take_changed();
+        picker.paste("name\nsecond line");
+        assert_eq!(picker.scope(), (Kind::All, "rename"));
+        assert!(picker.take_changed());
+        let (item_idx, _) = picker.filtered.first().ok_or("no results")?;
+        let item = picker.items.get(*item_idx).ok_or("no item")?;
+        assert_eq!(item.label, "Rename Symbol");
+        Ok(())
     }
 
     #[test]

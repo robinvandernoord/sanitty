@@ -55,6 +55,14 @@ impl App {
                     find.paste(&text, doc);
                 }
             }
+            Overlay::Picker(picker) => {
+                picker.paste(&text);
+                if picker.take_changed() {
+                    self.launcher_search();
+                }
+            }
+            Overlay::AllKeys(keys) => keys.paste(&text),
+            Overlay::Explorer(explorer) => explorer.paste(&text),
             Overlay::None => {
                 if let Some(doc) = self.doc() {
                     if doc.multi() {

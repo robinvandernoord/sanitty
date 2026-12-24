@@ -235,6 +235,12 @@ impl Explorer {
         }
     }
 
+    /// Add pasted text (its first line) to the search.
+    pub fn paste(&mut self, text: &str) {
+        self.query.push_str(text.lines().next().unwrap_or(""));
+        self.search();
+    }
+
     pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
         let plain = !key
             .modifiers
